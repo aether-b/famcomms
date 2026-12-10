@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Family Comms</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <div><strong>Family Comms</strong><span id="status">Private family chat</span></div>
+    <button id="logout" class="secondary hidden">Sign out</button>
+  </header>
+  <main id="app">
+    <section id="auth-view" class="card auth-card">
+      <h1 id="auth-title">Welcome back</h1>
+      <p id="auth-subtitle">Sign in to join the conversation.</p>
+      <form id="auth-form">
+        <label>Email <input id="email" name="email" type="email" autocomplete="email" required></label>
+        <label id="password-label">Password <input id="password" name="password" type="password" autocomplete="current-password" required></label>
+        <label id="family-name-label" class="hidden">Family <input id="family-code-family" maxlength="80" autocomplete="off"></label>
+        <label id="family-code-label" class="hidden">Family Code <input id="family-code" minlength="12" maxlength="256" autocomplete="off"></label>
+        <label id="family-identity-label" class="hidden">Choose your identity <select id="family-identity"></select></label>
+        <p id="auth-error" class="error" role="alert"></p>
+        <button type="submit" id="auth-submit">Sign in</button>
+      </form>
+      <button id="forgot-password" class="text-button" type="button">Forgot password?</button>
+      <button id="family-code-login" class="text-button" type="button">Sign in with a family code</button>
+      <button id="back-to-login" class="text-button hidden" type="button">Back to sign in</button>
+    </section>
+
+    <section id="chat-view" class="hidden chat-layout">
+      <aside class="card sidebar">
+        <div class="section-heading"><h2>Rooms</h2></div>
+        <form id="room-form" class="inline-form">
+          <input id="room-name" maxlength="60" placeholder="New room name" required aria-label="New room name">
+          <button type="submit">Create</button>
+        </form>
+        <nav id="room-list" aria-label="Chat rooms"></nav>
+        <button id="admin-button" class="secondary hidden">Administration</button>
+        <form id="profile-form" class="profile-form">
+          <img id="profile-avatar" class="avatar avatar-large hidden" alt="Your profile picture">
+          <label for="profile-picture" class="upload-label">Update profile picture</label>
+          <input id="profile-picture" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif">
+          <p id="profile-message" class="notice"></p>
+        </form>
+      </aside>
+      <section class="card conversation">
+        <div class="section-heading"><div><h1 id="room-title">Choose a room</h1><p id="room-note">Create or select a room to begin.</p></div></div>
+        <button id="load-older-messages" class="secondary load-older hidden" type="button">Load older messages</button>
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <form id="message-form" class="message-form">
+          <input id="message-input" maxlength="4000" placeholder="Write a message" autocomplete="off" aria-label="Message" disabled required>
+          <label id="message-image-label" class="attachment-button hidden" for="message-image" title="Attach image">📎</label>
+          <input id="message-image" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif">
+          <button type="submit" disabled>Send</button>
+        </form>
+      </section>
+    </section>
+
+    <section id="admin-view" class="hidden card admin-card">
+      <div class="section-heading"><div><h1>Administration</h1><p>Manage families, members, roles, rooms, and audit activity.</p></div><button id="close-admin" class="secondary">Back to chat</button></div>
+      <div class="admin-grid">
+        <div>
+          <section id="family-section">
+            <h2>Families</h2>
+            <form id="family-form" class="inline-form">
+              <input id="family-name" maxlength="80" placeholder="New family name" required aria-label="New family name">
+              <input id="family-code-create" type="password" minlength="12" maxlength="256" placeholder="Family code (12+ characters)" required aria-label="New family code">
+              <button type="submit">Create</button>
+            </form>
+            <div id="families" class="data-list"></div>
+          </section>
+          <h2>Invite a user</h2>
+          <form id="invite-form">
+            <label>Name <input id="invite-name" maxlength="80" required></label>
+            <label>Email <input id="invite-email" type="email" required></label>
+            <label>Family <select id="invite-family" required></select></label>
+            <label class="checkbox-label"><input id="invite-admin" type="checkbox"> Make this user a family administrator</label>
+            <p id="invite-message" class="notice"></p>
+            <button type="submit">Send invitation</button>
+          </form>
+          <h2>Users</h2>
+          <div id="users" class="data-list"></div>
+          <h2>Chatrooms</h2>
+          <div id="admin-rooms" class="data-list"></div>
+        </div>
+        <div>
+          <h2>Recent audit log</h2>
+          <div id="audit-logs" class="data-list audit-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
