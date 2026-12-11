@@ -9,7 +9,8 @@ COPY public ./public
 COPY src ./src
 RUN mkdir -p /app/uploads
 
-ENV NODE_ENV=production
+ARG BUILD_COMMIT
+ENV NODE_ENV=production BUILD_COMMIT=${BUILD_COMMIT}
 EXPOSE 3000
 
 CMD ["npm", "start"]

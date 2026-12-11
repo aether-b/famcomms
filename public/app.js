@@ -2,7 +2,8 @@ const $ = (selector) => document.querySelector(selector);
 const state = {
   user: null, rooms: [], families: [], roomId: null, socket: null,
   inviteToken: null, resetToken: null, forgotMode: false, familyCodeMode: false,
-  familyIdentities: [], messageCursor: null, loadingOlder: false
+  familyIdentities: [], messageCursor: null, loadingOlder: false,
+  searchGeneration: 0, searchTerm: "", searchCursor: null
 };
 
 function showView(name) {
@@ -158,6 +159,7 @@ function renderRooms() {
         try {
           await request(`/api/rooms/${room.id}`, { method: "DELETE" });
           if (state.roomId === room.id) {
+            resetRoomSearch();
             state.roomId = null;
             $("#messages").replaceChildren();
             $("#room-title").textContent = "Choose a room";
@@ -184,6 +186,7 @@ async function loadRooms() {
 }
 
 async function joinRoom(room) {
+  resetRoomSearch();
   state.roomId = room.id;
   renderRooms();
   $("#room-title").textContent = room.name;
@@ -191,6 +194,7 @@ async function joinRoom(room) {
   $("#messages").replaceChildren();
   state.messageCursor = null;
   const data = await request(`/api/rooms/${room.id}/messages`);
+  if (state.roomId !== room.id) return;
   data.messages.forEach(renderMessage);
   state.messageCursor = data.nextCursor;
   $("#load-older-messages").classList.toggle("hidden", !state.messageCursor);
@@ -203,8 +207,78 @@ async function joinRoom(room) {
   state.socket.emit("room:join", room.id);
   $("#message-input").disabled = false;
   $("#message-form button").disabled = false;
+  $("#search-input").disabled = false;
+  $("#search-form button").disabled = false;
   $("#message-input").focus();
 }
+
+function resetRoomSearch() {
+  state.searchGeneration += 1;
+  state.searchTerm = "";
+  state.searchCursor = null;
+  $("#search-input").value = "";
+  $("#search-input").disabled = true;
+  $("#search-form button").disabled = true;
+  $("#search-results").classList.add("hidden");
+  $("#search-messages").replaceChildren();
+  $("#more-search").classList.add("hidden");
+  $("#more-search").disabled = false;
+}
+
+async function loadSearchResults({ append = false } = {}) {
+  const generation = state.searchGeneration;
+  const roomId = state.roomId;
+  const term = state.searchTerm;
+  const params = new URLSearchParams({ q: term });
+  if (append && state.searchCursor) params.set("before", state.searchCursor);
+  const more = $("#more-search");
+  more.disabled = true;
+  try {
+    const data = await request(`/api/rooms/${roomId}/messages?${params}`);
+    if (generation !== state.searchGeneration || roomId !== state.roomId) return;
+    const results = $("#search-messages");
+    if (!append) results.replaceChildren();
+    for (const message of [...data.messages].reverse()) results.append(createMessageElement(message));
+    state.searchCursor = data.nextCursor;
+    more.classList.toggle("hidden", !state.searchCursor);
+    $("#search-status").textContent = results.children.length
+      ? `Results for "${term}"`
+      : `No messages found for "${term}".`;
+  } catch (error) {
+    if (generation === state.searchGeneration && roomId === state.roomId) {
+      $("#search-status").textContent = error.message;
+    }
+  } finally {
+    if (generation === state.searchGeneration) more.disabled = false;
+  }
+}
+
+$("#search-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const term = $("#search-input").value.trim();
+  if (!state.roomId || !term) {
+    $("#search-input").setCustomValidity("Enter text to search.");
+    $("#search-input").reportValidity();
+    return;
+  }
+  state.searchGeneration += 1;
+  state.searchTerm = term;
+  state.searchCursor = null;
+  $("#search-messages").replaceChildren();
+  $("#search-status").textContent = "Searching...";
+  $("#search-results").classList.remove("hidden");
+  $("#more-search").classList.add("hidden");
+  await loadSearchResults();
+});
+$("#search-input").addEventListener("input", (event) => event.target.setCustomValidity(""));
+$("#more-search").addEventListener("click", () => loadSearchResults({ append: true }));
+$("#close-search").addEventListener("click", () => {
+  resetRoomSearch();
+  if (state.roomId) {
+    $("#search-input").disabled = false;
+    $("#search-form button").disabled = false;
+  }
+});
 
 $("#load-older-messages").addEventListener("click", async () => {
   if (!state.roomId || !state.messageCursor || state.loadingOlder) return;
@@ -253,6 +327,7 @@ function connectSocket() {
     if (state.roomId) state.socket.emit("room:join", state.roomId);
   });
   state.socket.on("room:deleted", async () => {
+    resetRoomSearch();
     state.roomId = null;
     await loadRooms();
   });
@@ -262,21 +337,63 @@ function connectSocket() {
 }
 
 async function enterApp(user) {
+  state.socket?.disconnect();
+  resetRoomSearch();
   state.user = user;
+  state.roomId = null;
+  state.rooms = [];
+  $("#messages").replaceChildren();
+  $("#room-title").textContent = "Choose a room";
+  $("#room-note").textContent = "Create or select a room to begin.";
+  $("#message-input").disabled = true;
+  $("#message-form button").disabled = true;
+  $("#load-older-messages").classList.add("hidden");
+  $("#header-family").textContent = user.familyName ? `· ${user.familyName}` : "";
   showView("chat-view");
   $("#admin-button").classList.toggle("hidden", !user.isAdmin || user.isFamilyCode);
   $("#room-form").classList.toggle("hidden", Boolean(user.isFamilyCode));
   $("#status").textContent = `${user.displayName} · ${user.familyName ?? "No family"}${user.isFamilyCode ? " · Temporary access" : ""}`;
   $("#profile-avatar").classList.toggle("hidden", !user.avatarUrl);
   if (user.avatarUrl) $("#profile-avatar").src = user.avatarUrl;
-  connectSocket();
-  const requestedRoom = new URLSearchParams(location.search).get("room");
-  await loadRooms();
-  if (requestedRoom) {
-    const room = state.rooms.find((candidate) => candidate.id === requestedRoom);
-    if (room) await joinRoom(room);
+  const { families } = await request("/api/families");
+  const familySwitch = $("#family-switch");
+  familySwitch.disabled = true;
+  familySwitch.replaceChildren();
+  for (const family of families) {
+    const option = document.createElement("option");
+    option.value = family.id;
+    option.textContent = family.name;
+    option.selected = family.id === user.familyId;
+    familySwitch.append(option);
+  }
+  $("#family-switch-label").classList.toggle("hidden", families.length < 2 || Boolean(user.isFamilyCode));
+  try {
+    connectSocket();
+    const requestedRoom = new URLSearchParams(location.search).get("room");
+    await loadRooms();
+    if (requestedRoom) {
+      const room = state.rooms.find((candidate) => candidate.id === requestedRoom);
+      if (room) await joinRoom(room);
+    }
+  } finally {
+    familySwitch.disabled = false;
   }
 }
+
+$("#family-switch").addEventListener("change", async (event) => {
+  event.target.disabled = true;
+  try {
+    const data = await request("/api/session/family", {
+      method: "POST", body: JSON.stringify({ familyId: event.target.value })
+    });
+    await enterApp(data.user);
+  } catch (error) {
+    window.alert(error.message);
+    location.reload();
+  } finally {
+    event.target.disabled = false;
+  }
+});
 
 async function checkInvitation() {
   const params = new URLSearchParams(location.search);
@@ -486,6 +603,8 @@ $("#logout").addEventListener("click", async () => {
   state.socket?.disconnect();
   state.user = null;
   state.roomId = null;
+  resetRoomSearch();
+  $("#header-family").textContent = "";
   $("#status").textContent = "Private family chat";
   showView("auth-view");
 });
@@ -551,10 +670,12 @@ $("#profile-picture").addEventListener("change", async () => {
 });
 
 async function loadAdmin() {
+  const currentUser = state.user;
   const [familyData, userData, roomData, auditData] = await Promise.all([
     request("/api/admin/families"), request("/api/admin/users"), request("/api/admin/rooms"),
     request("/api/admin/audit-logs")
   ]);
+  if (state.user !== currentUser) return;
   state.families = familyData.families;
   $("#family-section").classList.remove("hidden");
   $("#family-form").classList.toggle("hidden", !state.user.isSuperAdmin);
@@ -609,32 +730,83 @@ async function loadAdmin() {
     const item = document.createElement("div");
     item.className = "data-item";
     const name = document.createElement("strong");
-    name.textContent = `${user.displayName}${user.isSuperAdmin ? " (platform admin)" : user.isAdmin ? " (admin)" : ""}`;
+    name.textContent = `${user.displayName}${user.isSuperAdmin ? " (platform admin)" : ""}`;
     const detail = document.createElement("small");
-    detail.textContent = `${user.email} · ${user.familyName ?? "Unassigned"} · ${user.isActive ? "Active" : "Pending invitation"}`;
+    detail.textContent = `${user.email} · ${user.isActive ? "Active" : "Pending invitation"}`;
     item.append(name, detail);
-    if (!user.isSuperAdmin) {
-      const actions = document.createElement("div");
-      actions.className = "data-item-actions";
-      const familySelect = document.createElement("select");
-      familySelect.setAttribute("aria-label", `Family for ${user.displayName}`);
-      for (const family of familyData.families) {
-        const option = document.createElement("option");
-        option.value = family.id;
-        option.textContent = family.name;
-        option.selected = family.id === user.familyId;
-        familySelect.append(option);
-      }
-      familySelect.disabled = !state.user.isSuperAdmin;
+    for (const membership of user.memberships) {
+      const membershipRow = document.createElement("div");
+      membershipRow.className = "membership-row";
       const role = document.createElement("label");
       role.className = "checkbox-label";
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
-      checkbox.checked = user.isAdmin;
+      checkbox.checked = membership.isAdmin;
+      checkbox.disabled = user.isSuperAdmin;
+      role.append(checkbox, `${membership.name} · Admin`);
+      membershipRow.append(role);
+      if (!user.isSuperAdmin) {
+        const save = document.createElement("button");
+        save.type = "button";
+        save.textContent = "Save role";
+        save.addEventListener("click", async () => {
+          try {
+            await request(`/api/admin/users/${user.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ familyId: membership.id, isAdmin: checkbox.checked })
+            });
+            await loadAdmin();
+          } catch (error) {
+            window.alert(error.message);
+          }
+        });
+        membershipRow.append(save);
+        if (state.user.isSuperAdmin && user.memberships.length > 1) {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "room-delete";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", async () => {
+            if (!window.confirm(`Remove ${user.displayName} from ${membership.name}?`)) return;
+            try {
+              await request(`/api/admin/users/${user.id}/families/${membership.id}`, { method: "DELETE" });
+              await loadAdmin();
+            } catch (error) {
+              window.alert(error.message);
+            }
+          });
+          membershipRow.append(remove);
+        }
+      }
+      item.append(membershipRow);
+    }
+    if (state.user.isSuperAdmin) {
+      const availableFamilies = familyData.families.filter(
+        (family) => !user.memberships.some((membership) => membership.id === family.id)
+      );
+      if (availableFamilies.length === 0) {
+        users.append(item);
+        continue;
+      }
+      const actions = document.createElement("div");
+      actions.className = "data-item-actions";
+      const familySelect = document.createElement("select");
+      familySelect.setAttribute("aria-label", `Add family for ${user.displayName}`);
+      for (const family of availableFamilies) {
+        const option = document.createElement("option");
+        option.value = family.id;
+        option.textContent = family.name;
+        familySelect.append(option);
+      }
+      const role = document.createElement("label");
+      role.className = "checkbox-label";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.disabled = user.isSuperAdmin;
       role.append(checkbox, " Admin");
       const save = document.createElement("button");
       save.type = "button";
-      save.textContent = "Save";
+      save.textContent = "Add family";
       save.addEventListener("click", async () => {
         try {
           await request(`/api/admin/users/${user.id}`, {
@@ -738,6 +910,13 @@ $("#invite-form").addEventListener("submit", async (event) => {
 });
 
 (async () => {
+  try {
+    const data = await request("/api/version");
+    $("#build-version").textContent = `Version ${data.version} · Commit ${data.commit ?? "unavailable"}`;
+  } catch (error) {
+    console.error("Unable to load build version:", error);
+    $("#build-version").textContent = "Version unavailable";
+  }
   if (await checkInvitation()) return;
   try {
     const data = await request("/api/session");

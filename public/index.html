@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Family Comms</title>
+  <title>Family Connect</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header>
-    <div><strong>Family Comms</strong><span id="status">Private family chat</span></div>
+    <div><strong>Family Connect <span id="header-family"></span></strong><span id="status">Private family chat</span></div>
     <button id="logout" class="secondary hidden">Sign out</button>
   </header>
   <main id="app">
@@ -31,6 +31,7 @@
 
     <section id="chat-view" class="hidden chat-layout">
       <aside class="card sidebar">
+        <label id="family-switch-label" class="hidden">Family group <select id="family-switch"></select></label>
         <div class="section-heading"><h2>Rooms</h2></div>
         <form id="room-form" class="inline-form">
           <input id="room-name" maxlength="60" placeholder="New room name" required aria-label="New room name">
@@ -47,6 +48,15 @@
       </aside>
       <section class="card conversation">
         <div class="section-heading"><div><h1 id="room-title">Choose a room</h1><p id="room-note">Create or select a room to begin.</p></div></div>
+        <form id="search-form" class="inline-form">
+          <input id="search-input" type="search" maxlength="200" placeholder="Search this room" aria-label="Search this room" disabled required>
+          <button type="submit" disabled>Search</button>
+        </form>
+        <section id="search-results" class="search-results hidden" aria-label="Search results">
+          <div class="search-heading"><p id="search-status" role="status"></p><button id="close-search" class="secondary" type="button">Close</button></div>
+          <div id="search-messages" class="search-messages"></div>
+          <button id="more-search" class="secondary hidden" type="button">More results</button>
+        </section>
         <button id="load-older-messages" class="secondary load-older hidden" type="button">Load older messages</button>
         <div id="messages" class="messages" aria-live="polite"></div>
         <form id="message-form" class="message-form">
@@ -92,6 +102,7 @@
       </div>
     </section>
   </main>
+  <footer id="build-version">Loading version...</footer>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/app.js"></script>
 </body>

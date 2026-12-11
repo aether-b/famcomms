@@ -20,6 +20,11 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadsDirectory = path.join(__dirname, "..", "uploads");
+const { version } = JSON.parse(await fs.readFile(path.join(__dirname, "..", "package.json"), "utf8"));
+const buildCommit = process.env.BUILD_COMMIT?.trim() || null;
+if (buildCommit && !/^[0-9a-f]{7,64}$/i.test(buildCommit)) {
+  throw new Error("BUILD_COMMIT must be a Git commit hash.");
+}
 const PgSession = connectPgSimple(session);
 const app = express();
 const server = http.createServer(app);
@@ -79,6 +84,19 @@ function getIp(req) {
   return normalizeIp(req.ip);
 }
 
+async function sessionUser(session) {
+  const result = await pool.query(
+    `SELECT u.id, u.email, u.display_name, (m.is_admin OR u.is_super_admin) AS is_admin,
+            u.is_super_admin, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
+     FROM users u
+     JOIN family_memberships m ON m.user_id = u.id AND m.family_id = COALESCE($2::bigint, u.family_id)
+     JOIN families f ON f.id = m.family_id
+     WHERE u.id = $1`,
+    [session.userId, session.familyId ?? null]
+  );
+  return result.rows[0];
+}
+
 async function requireUser(req, res, next) {
   try {
     if (!req.session.userId) return res.status(401).json({ error: "Please sign in." });
@@ -86,12 +104,7 @@ async function requireUser(req, res, next) {
       req.session.destroy(() => {});
       return res.status(401).json({ error: "This temporary family session has expired." });
     }
-    const result = await pool.query(
-      `SELECT u.id, u.email, u.display_name, u.is_admin, u.is_super_admin, u.is_active, u.family_id, f.name AS family_name
-       FROM users u LEFT JOIN families f ON f.id = u.family_id WHERE u.id = $1`,
-      [req.session.userId]
-    );
-    const user = result.rows[0];
+    const user = await sessionUser(req.session);
     if (!user?.is_active) {
       req.session.destroy(() => {});
       return res.status(401).json({ error: "Your account is no longer active." });
@@ -100,8 +113,8 @@ async function requireUser(req, res, next) {
       ? { ...user, is_admin: false, is_super_admin: false }
       : user;
     req.session.familyId = String(user.family_id);
-    req.session.isAdmin = user.is_admin;
-    req.session.isSuperAdmin = user.is_super_admin;
+    req.session.isAdmin = req.currentUser.is_admin;
+    req.session.isSuperAdmin = req.currentUser.is_super_admin;
     next();
   } catch (error) {
     next(error);
@@ -128,7 +141,7 @@ async function audit(req, action, details = {}, userId = req.session.userId ?? n
   await pool.query(
     `INSERT INTO audit_logs (user_id, family_id, action, ip_address, details)
      VALUES ($1, COALESCE($5, (SELECT family_id FROM users WHERE id = $1)), $2, $3, $4)`,
-    [userId, action, getIp(req), details, details.familyId ?? null]
+    [userId, action, getIp(req), details, details.familyId ?? req.currentUser?.family_id ?? req.session.familyId ?? null]
   );
 }
 
@@ -193,7 +206,11 @@ app.get("/api/uploads/:uploadId", requireUser, asyncRoute(async (req, res) => {
   const uploadId = String(req.params.uploadId);
   if (!/^[0-9a-f-]{36}$/i.test(uploadId)) return res.status(404).json({ error: "Image not found." });
   const result = await pool.query(
-    "SELECT file_name FROM uploads WHERE id = $1 AND family_id = $2",
+    `SELECT file_name FROM uploads
+     WHERE id = $1 AND (family_id = $2 OR
+       (kind = 'avatar' AND EXISTS (
+         SELECT 1 FROM family_memberships m WHERE m.user_id = uploads.user_id AND m.family_id = $2
+       )))`,
     [uploadId, req.currentUser.family_id]
   );
   if (result.rowCount === 0) return res.status(404).json({ error: "Image not found." });
@@ -206,16 +223,12 @@ app.get("/api/session", asyncRoute(async (req, res) => {
     req.session.destroy(() => {});
     return res.json({ user: null });
   }
-  const result = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.is_admin, u.is_super_admin, u.is_active, u.family_id, u.avatar_url, f.name AS family_name
-     FROM users u LEFT JOIN families f ON f.id = u.family_id WHERE u.id = $1`,
-    [req.session.userId]
-  );
-  if (result.rowCount === 0 || !result.rows[0].is_active) {
+  const row = await sessionUser(req.session);
+  if (!row?.is_active) {
     req.session.destroy(() => {});
     return res.json({ user: null });
   }
-  const user = publicUser(result.rows[0]);
+  const user = publicUser(row);
   if (req.session.familyCode) {
     user.isAdmin = false;
     user.isSuperAdmin = false;
@@ -225,12 +238,45 @@ app.get("/api/session", asyncRoute(async (req, res) => {
   res.json({ user });
 }));
 
+app.get("/api/version", (_req, res) => res.json({ version, commit: buildCommit }));
+
+app.get("/api/families", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) {
+    return res.json({ families: [{ id: String(req.currentUser.family_id), name: req.currentUser.family_name }] });
+  }
+  const result = await pool.query(
+    `SELECT f.id, f.name FROM family_memberships m
+     JOIN families f ON f.id = m.family_id WHERE m.user_id = $1 ORDER BY f.name, f.id`,
+    [req.currentUser.id]
+  );
+  res.json({ families: result.rows.map((row) => ({ id: String(row.id), name: row.name })) });
+}));
+
+app.post("/api/session/family", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions cannot switch families." });
+  const familyId = String(req.body.familyId ?? "");
+  if (!/^\d+$/.test(familyId)) return res.status(400).json({ error: "Invalid family." });
+  const user = await sessionUser({ userId: req.session.userId, familyId });
+  if (!user?.is_active) return res.status(404).json({ error: "Family membership not found." });
+  req.session.familyId = familyId;
+  req.session.isAdmin = user.is_admin;
+  req.session.isSuperAdmin = user.is_super_admin;
+  await new Promise((resolve, reject) => req.session.save((error) => error ? reject(error) : resolve()));
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.request.sessionID === req.sessionID) socket.disconnect(true);
+  }
+  await audit(req, "family_switched", { familyId });
+  res.json({ user: publicUser(user) });
+}));
+
 app.post("/api/login", loginLimiter, asyncRoute(async (req, res) => {
   const email = String(req.body.email ?? "").trim().toLowerCase();
   const password = String(req.body.password ?? "");
   const result = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.password_hash, u.is_admin, u.is_super_admin, u.is_active, u.family_id, u.avatar_url, f.name AS family_name
-     FROM users u LEFT JOIN families f ON f.id = u.family_id WHERE email = $1`,
+    `SELECT u.id, u.email, u.display_name, u.password_hash, (m.is_admin OR u.is_super_admin) AS is_admin,
+            u.is_super_admin, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
+     FROM users u JOIN family_memberships m ON m.user_id = u.id AND m.family_id = u.family_id
+     JOIN families f ON f.id = m.family_id WHERE u.email = $1`,
     [email]
   );
   const user = result.rows[0];
@@ -286,8 +332,9 @@ app.post("/api/family-code/identities", familyCodeLimiter, asyncRoute(async (req
     return res.status(401).json({ error: "Family and code do not match." });
   }
   const users = await pool.query(
-    `SELECT id, display_name FROM users
-     WHERE family_id = $1 AND is_active ORDER BY display_name`,
+    `SELECT u.id, u.display_name FROM users u
+     JOIN family_memberships m ON m.user_id = u.id
+     WHERE m.family_id = $1 AND u.is_active ORDER BY u.display_name`,
     [family.id]
   );
   res.json({
@@ -319,9 +366,10 @@ app.post("/api/family-code/login", familyCodeLimiter, asyncRoute(async (req, res
     return res.status(409).json({ error: "This family does not have an active Sala room yet." });
   }
   const identity = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.is_active, u.family_id, u.avatar_url, f.name AS family_name
-     FROM users u JOIN families f ON f.id = u.family_id
-     WHERE u.id = $1 AND u.family_id = $2 AND u.is_active`,
+    `SELECT u.id, u.email, u.display_name, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
+     FROM users u JOIN family_memberships m ON m.user_id = u.id
+     JOIN families f ON f.id = m.family_id
+     WHERE u.id = $1 AND m.family_id = $2 AND u.is_active`,
     [identityId, family.id]
   );
   if (identity.rowCount === 0) {
@@ -531,13 +579,20 @@ app.patch("/api/admin/families/:familyId/code", requireUser, requireAdmin, async
 
 app.get("/api/admin/users", requireUser, requireAdmin, asyncRoute(async (req, res) => {
   const result = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.is_admin, u.is_super_admin, u.is_active, u.family_id, u.avatar_url, u.created_at, f.name AS family_name
-     FROM users u LEFT JOIN families f ON f.id = u.family_id
-     ${req.currentUser.is_super_admin ? "" : "WHERE u.family_id = $1"}
+    `SELECT u.id, u.email, u.display_name, u.is_admin, u.is_super_admin, u.is_active,
+            u.family_id, u.avatar_url, u.created_at,
+            json_agg(json_build_object('id', f.id::text, 'name', f.name, 'isAdmin', m.is_admin)
+                     ORDER BY f.name, f.id) AS memberships
+     FROM users u JOIN family_memberships m ON m.user_id = u.id
+     JOIN families f ON f.id = m.family_id
+     ${req.currentUser.is_super_admin ? "" : "WHERE m.family_id = $1"}
+     GROUP BY u.id
      ORDER BY u.created_at DESC`,
     req.currentUser.is_super_admin ? [] : [req.currentUser.family_id]
   );
-  res.json({ users: result.rows.map((row) => ({ ...publicUser(row), createdAt: row.created_at })) });
+  res.json({ users: result.rows.map((row) => ({
+    ...publicUser(row), memberships: row.memberships, createdAt: row.created_at
+  })) });
 }));
 
 app.post("/api/admin/users", requireUser, requireAdmin, asyncRoute(async (req, res) => {
@@ -572,6 +627,10 @@ app.post("/api/admin/users", requireUser, requireAdmin, asyncRoute(async (req, r
     }
     createdUser = userResult.rows[0];
     await client.query(
+      "INSERT INTO family_memberships (user_id, family_id, is_admin) VALUES ($1, $2, $3)",
+      [createdUser.id, familyId, isAdmin]
+    );
+    await client.query(
       `INSERT INTO rooms (name, created_by, family_id)
        VALUES ('Sala', $1, $2) ON CONFLICT (family_id, name) DO NOTHING`,
       [createdUser.id, familyId]
@@ -597,31 +656,51 @@ app.post("/api/admin/users", requireUser, requireAdmin, asyncRoute(async (req, r
 app.patch("/api/admin/users/:userId", requireUser, requireAdmin, asyncRoute(async (req, res) => {
   const userId = String(req.params.userId);
   if (!/^\d+$/.test(userId)) return res.status(400).json({ error: "Invalid user." });
-  const target = await pool.query(
-    "SELECT id, family_id, is_super_admin FROM users WHERE id = $1",
-    [userId]
-  );
-  if (target.rowCount === 0) return res.status(404).json({ error: "User not found." });
-  const targetUser = target.rows[0];
-  if (!req.currentUser.is_super_admin && String(targetUser.family_id) !== String(req.currentUser.family_id)) {
-    return res.status(404).json({ error: "User not found." });
-  }
-  if (targetUser.is_super_admin) {
-    return res.status(403).json({ error: "Platform administrator roles cannot be changed here." });
-  }
-
   const familyId = req.currentUser.is_super_admin
-    ? String(req.body.familyId ?? targetUser.family_id)
+    ? String(req.body.familyId ?? "")
     : String(req.currentUser.family_id);
   const isAdmin = req.body.isAdmin === true;
   if (!/^\d+$/.test(familyId)) return res.status(400).json({ error: "Choose a valid family." });
-  const result = await pool.query(
-    `UPDATE users SET family_id = $1, is_admin = $2
-     WHERE id = $3 AND EXISTS (SELECT 1 FROM families WHERE id = $1)
-     RETURNING id, email, display_name, is_admin, is_super_admin, is_active, family_id, created_at`,
-    [familyId, isAdmin, userId]
-  );
-  if (result.rowCount === 0) return res.status(404).json({ error: "Family not found." });
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const target = await client.query("SELECT id, is_super_admin FROM users WHERE id = $1 FOR UPDATE", [userId]);
+    if (target.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "User not found." });
+    }
+    if (target.rows[0].is_super_admin && !req.currentUser.is_super_admin) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Platform administrator roles cannot be changed here." });
+    }
+    if (!req.currentUser.is_super_admin) {
+      const membership = await client.query(
+        "SELECT 1 FROM family_memberships WHERE user_id = $1 AND family_id = $2",
+        [userId, familyId]
+      );
+      if (membership.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "User not found in this family." });
+      }
+    }
+    const result = await client.query(
+      `INSERT INTO family_memberships (user_id, family_id, is_admin)
+       SELECT $1, id, $3 FROM families WHERE id = $2
+       ON CONFLICT (user_id, family_id) DO UPDATE SET is_admin = EXCLUDED.is_admin
+       RETURNING family_id`,
+      [userId, familyId, isAdmin]
+    );
+    if (result.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Family not found." });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
   await audit(req, "user_assignment_changed", { userId, familyId, isAdmin });
   for (const socket of io.sockets.sockets.values()) {
     if (String(socket.request.session?.userId) === userId) {
@@ -629,7 +708,61 @@ app.patch("/api/admin/users/:userId", requireUser, requireAdmin, asyncRoute(asyn
       socket.disconnect(true);
     }
   }
-  res.json({ user: publicUser(result.rows[0]) });
+  res.json({ ok: true });
+}));
+
+app.delete("/api/admin/users/:userId/families/:familyId", requireUser, requireAdmin, requirePlatformAdmin, asyncRoute(async (req, res) => {
+  const userId = String(req.params.userId);
+  const familyId = String(req.params.familyId);
+  if (!/^\d+$/.test(userId) || !/^\d+$/.test(familyId)) {
+    return res.status(400).json({ error: "Invalid user or family." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const target = await client.query("SELECT id, is_super_admin FROM users WHERE id = $1 FOR UPDATE", [userId]);
+    if (target.rowCount === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "User not found." });
+    }
+    if (target.rows[0].is_super_admin) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error: "Platform administrator memberships cannot be removed here." });
+    }
+    const memberships = await client.query(
+      "SELECT family_id FROM family_memberships WHERE user_id = $1 ORDER BY family_id",
+      [userId]
+    );
+    if (!memberships.rows.some((row) => String(row.family_id) === familyId)) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Family membership not found." });
+    }
+    if (memberships.rowCount < 2) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A user must belong to at least one family." });
+    }
+    await client.query("DELETE FROM family_memberships WHERE user_id = $1 AND family_id = $2", [userId, familyId]);
+    await client.query(
+      `UPDATE users SET family_id = (SELECT family_id FROM family_memberships WHERE user_id = $1 ORDER BY family_id LIMIT 1)
+       WHERE id = $1 AND family_id = $2`,
+      [userId, familyId]
+    );
+    await client.query("DELETE FROM sessions WHERE sess->>'userId' = $1 AND sess->>'familyId' = $2", [userId, familyId]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family_membership_removed", { userId, familyId });
+  for (const socket of io.sockets.sockets.values()) {
+    if (String(socket.request.session?.userId) === userId && String(socket.request.session?.familyId) === familyId) {
+      socket.emit("account:changed");
+      socket.disconnect(true);
+    }
+  }
+  res.json({ ok: true });
 }));
 
 app.get("/api/invitations/:token", asyncRoute(async (req, res) => {
@@ -667,8 +800,10 @@ app.post("/api/invitations/:token", loginLimiter, asyncRoute(async (req, res) =>
   const userId = result.rows[0].user_id;
   await audit(req, "invitation_accepted", {}, userId);
   const activatedUser = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.is_admin, u.is_super_admin, u.is_active, u.family_id, u.avatar_url, f.name AS family_name
-     FROM users u LEFT JOIN families f ON f.id = u.family_id WHERE u.id = $1`,
+    `SELECT u.id, u.email, u.display_name, (m.is_admin OR u.is_super_admin) AS is_admin,
+            u.is_super_admin, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
+     FROM users u JOIN family_memberships m ON m.user_id = u.id AND m.family_id = u.family_id
+     JOIN families f ON f.id = m.family_id WHERE u.id = $1`,
     [userId]
   );
   req.session.regenerate((error) => {
@@ -722,7 +857,8 @@ app.post("/api/rooms", requireUser, asyncRoute(async (req, res) => {
   const room = { id: String(result.rows[0].id), name: result.rows[0].name, createdAt: result.rows[0].created_at };
   await audit(req, "room_created", { roomId: room.id, roomName: room.name });
   const recipients = await pool.query(
-    "SELECT email FROM users WHERE is_active AND family_id = $1 AND id <> $2",
+    `SELECT u.email FROM users u JOIN family_memberships m ON m.user_id = u.id
+     WHERE u.is_active AND m.family_id = $1 AND u.id <> $2`,
     [req.currentUser.family_id, req.currentUser.id]
   );
   const notifications = await notifyRoomCreated(recipients.rows, room);
@@ -780,9 +916,11 @@ app.delete("/api/rooms/:roomId", requireUser, requireAdmin, asyncRoute(async (re
 
 app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) => {
   const beforeId = String(req.query.before ?? "");
+  const search = String(req.query.q ?? "").trim();
   if (beforeId && !/^\d+$/.test(beforeId)) {
     return res.status(400).json({ error: "Invalid message cursor." });
   }
+  if (search.length > 200) return res.status(400).json({ error: "Search must contain at most 200 characters." });
   const access = await pool.query(
     "SELECT 1 FROM rooms WHERE id = $1 AND family_id = $2 AND ($3 = FALSE OR name = 'Sala')", [
     req.params.roomId, req.currentUser.family_id, Boolean(req.session.familyCode)
@@ -796,8 +934,9 @@ app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) 
      JOIN rooms r ON r.id = m.room_id AND r.family_id = $2
        AND ($3 = FALSE OR r.name = 'Sala')
      WHERE m.room_id = $1 AND ($4 = '' OR m.id < $4::bigint)
+       AND ($5 = '' OR POSITION(lower($5) IN lower(m.body)) > 0)
      ORDER BY m.id DESC LIMIT 31`,
-    [req.params.roomId, req.currentUser.family_id, Boolean(req.session.familyCode), beforeId]
+    [req.params.roomId, req.currentUser.family_id, Boolean(req.session.familyCode), beforeId, search]
   );
   const hasMore = result.rows.length > 30;
   const rows = result.rows.slice(0, 30).reverse();
@@ -870,11 +1009,10 @@ async function socketUser(socket) {
     socket.request.session?.familyCode &&
     new Date(socket.request.session.familyCodeExpiresAt).getTime() <= Date.now()
   ) return null;
-  const result = await pool.query(
-    "SELECT id, family_id, is_active FROM users WHERE id = $1",
-    [socket.request.session?.userId]
-  );
-  const user = result.rows[0];
+  await new Promise((resolve, reject) => {
+    socket.request.session.reload((error) => error ? reject(error) : resolve());
+  });
+  const user = await sessionUser(socket.request.session);
   if (!user?.is_active) return null;
   return user;
 }
@@ -1008,7 +1146,8 @@ async function sendPendingFamilyDigests() {
       );
       if (messages.rowCount === 0) continue;
       const recipients = await pool.query(
-        "SELECT email, display_name FROM users WHERE family_id = $1 AND is_active ORDER BY id",
+        `SELECT u.email, u.display_name FROM users u JOIN family_memberships m ON m.user_id = u.id
+         WHERE m.family_id = $1 AND u.is_active ORDER BY u.id`,
         [family.id]
       );
       const rooms = [];

@@ -39,6 +39,17 @@ const schema = `
   ALTER TABLE users ADD COLUMN IF NOT EXISTS family_id BIGINT REFERENCES families(id);
   ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 
+  CREATE TABLE IF NOT EXISTS family_memberships (
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    family_id BIGINT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    is_admin BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (user_id, family_id)
+  );
+  CREATE INDEX IF NOT EXISTS family_memberships_family_idx ON family_memberships(family_id);
+  CREATE TABLE IF NOT EXISTS app_migrations (
+    name TEXT PRIMARY KEY
+  );
+
   CREATE TABLE IF NOT EXISTS invitations (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
@@ -81,6 +92,14 @@ const schema = `
   WHERE NOT EXISTS (SELECT 1 FROM families WHERE lower(name) = 'default family');
   UPDATE users SET family_id = (SELECT id FROM families WHERE name = 'Default Family')
     WHERE family_id IS NULL;
+  WITH migration AS (
+    INSERT INTO app_migrations (name) VALUES ('family_memberships')
+    ON CONFLICT DO NOTHING RETURNING name
+  )
+  INSERT INTO family_memberships (user_id, family_id, is_admin)
+  SELECT u.id, u.family_id, u.is_admin FROM users u, migration
+  WHERE u.family_id IS NOT NULL
+  ON CONFLICT DO NOTHING;
   UPDATE rooms SET family_id = (
     SELECT u.family_id FROM users u WHERE u.id = rooms.created_by
   ) WHERE family_id IS NULL;
@@ -205,6 +224,12 @@ export async function initializeDatabase() {
       [config.adminEmail.toLowerCase()]
     );
   }
+  await pool.query(
+    `INSERT INTO family_memberships (user_id, family_id, is_admin)
+     SELECT id, family_id, TRUE FROM users WHERE email = $1 AND family_id IS NOT NULL
+     ON CONFLICT DO NOTHING`,
+    [config.adminEmail.toLowerCase()]
+  );
   await pool.query(
     `INSERT INTO rooms (name, created_by, family_id)
      SELECT 'Sala', u.id, f.id

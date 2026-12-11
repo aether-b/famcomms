@@ -1,6 +1,6 @@
-# Family Comms
+# Family Connect
 
-A containerized private family web chat with email invitations, realtime rooms, PostgreSQL history, and administrator IP/audit logs. Families are isolated: members can only list, enter, and message in rooms belonging to their assigned family.
+A containerized private family web chat with email invitations, realtime rooms, PostgreSQL history, and administrator IP/audit logs. Users can belong to multiple families and switch between them; chatrooms and family-administrator permissions are restricted to the currently selected family.
 
 ## Run locally
 
@@ -8,12 +8,16 @@ A containerized private family web chat with email invitations, realtime rooms, 
 2. Set `POSTGRES_PASSWORD`, `SESSION_SECRET`, `INITIAL_ADMIN_EMAIL`, and `INITIAL_ADMIN_PASSWORD`. The initial administrator is created only when that email does not already exist. The application refuses to start when required secrets are missing.
 3. Run:
 
-   ```text
-   docker compose up --build
+   ```sh
+   BUILD_COMMIT=$(git rev-parse --short=12 HEAD) docker compose up --build
    ```
 
 4. Open `http://localhost:3000`.
 5. Open `http://localhost:8025` to view local invitation and room-notification emails.
+
+For PowerShell, run `$env:BUILD_COMMIT = git rev-parse --short=12 HEAD` before `docker compose up --build`. The footer shows the package version and commit supplied at build time. Builds without `BUILD_COMMIT` show “Commit unavailable”; the commit identifies the checkout, not uncommitted changes.
+
+If Docker requires `sudo`, use `sudo env BUILD_COMMIT="$(git rev-parse --short=12 HEAD)" docker compose up -d --build` so the build receives the hash.
 
 ## Public HTTP and HTTPS
 
@@ -28,13 +32,17 @@ Before starting Caddy, point the domain's DNS A record (and AAAA record, if used
 
 The app port is bound to `127.0.0.1:3000`, so production visitors cannot bypass Caddy and spoof forwarded IP headers. Local administrative access remains available at `http://localhost:3000`.
 
-The initial account is a platform administrator. It can create families, invite members or family administrators into them, move users between families, change family-admin roles, and delete any chatroom. A family administrator can manage users and rooms only within its assigned family.
+The initial account is a platform administrator. It can create families, invite users, add or remove family memberships, set family-admin roles separately for each membership, and delete any chatroom. A family administrator can manage users and rooms only within its currently selected family. A user must retain at least one family membership. Family-code sessions remain restricted to the family used to sign in.
+
+On first startup after upgrading, existing users' family assignments and roles are copied into memberships; existing accounts, rooms, and messages are retained. Before upgrading, back up both the PostgreSQL data and uploads volume, and test the backup and upgrade on a separate deployment. Do not remove the existing volumes.
+
+The integration test requires `TEST_DATABASE_URL` pointing to an empty, disposable PostgreSQL database. Run `npm test` with that variable set; without it, the database test is skipped.
 
 Families can also set a code of at least 12 characters. A member may use that code from the sign-in page, select an active family identity, and receive a two-hour temporary session restricted to the family's `Sala` room. Family-code sessions cannot use administration features or access/create other rooms. `Sala` is automatically created, pinned first, protected from deletion, and accepts plain text without hyperlinks; other rooms are ordered by their latest message activity.
 
 Non-`Sala` rooms support safe clickable links, simple `**bold**`/`*italic*` formatting, and uploaded images. Images are limited to 8 MB and normalized to resized WebP files. Users can also upload profile pictures. All media is private to authenticated members of the same family. Message bubbles show sender IP addresses linked to an external IP geolocation lookup.
 
-Chat history loads 30 messages per page with an older-history button. New family chat messages are compiled every five minutes and emailed to active family members with direct room links. `DIGEST_INTERVAL_MS` can override the interval, but production should retain `300000`.
+Chat history loads 30 messages per page with an older-history button. Search within the selected room to find matching text throughout its history; results are paginated and case-insensitive. New family chat messages are compiled every five minutes and emailed to active family members with direct room links. `DIGEST_INTERVAL_MS` can override the interval, but production should retain `300000`.
 
 ## Mail server
 
