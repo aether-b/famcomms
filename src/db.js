@@ -96,6 +96,10 @@ const schema = `
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   CREATE INDEX IF NOT EXISTS uploads_family_created_idx ON uploads(family_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS upload_file_deletions (
+    file_name TEXT PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
 
   CREATE TABLE IF NOT EXISTS rooms (
     id BIGSERIAL PRIMARY KEY,
@@ -109,7 +113,8 @@ const schema = `
 
   INSERT INTO families (name)
   SELECT 'Default Family'
-  WHERE NOT EXISTS (SELECT 1 FROM families WHERE lower(name) = 'default family');
+  WHERE NOT EXISTS (SELECT 1 FROM families WHERE lower(name) = 'default family')
+    AND NOT EXISTS (SELECT 1 FROM app_migrations WHERE name = 'default_family_deleted');
   UPDATE users SET family_id = (SELECT id FROM families WHERE name = 'Default Family')
     WHERE family_id IS NULL;
   WITH migration AS (
@@ -158,7 +163,8 @@ const schema = `
   CREATE OR REPLACE FUNCTION protect_sala_room() RETURNS trigger
   LANGUAGE plpgsql AS $$
   BEGIN
-    IF OLD.name = 'Sala' THEN
+    IF OLD.name = 'Sala'
+       AND current_setting('familycomms.deleting_family', true) IS DISTINCT FROM OLD.family_id::text THEN
       RAISE EXCEPTION 'The default Sala room cannot be deleted' USING ERRCODE = 'P0001';
     END IF;
     RETURN OLD;
@@ -268,6 +274,10 @@ export async function initializeDatabase() {
   await pool.query(schema);
   const existing = await pool.query("SELECT id FROM users WHERE email = $1", [config.adminEmail.toLowerCase()]);
   if (existing.rowCount === 0) {
+    await pool.query(
+      `INSERT INTO families (name) SELECT 'Default Family'
+       WHERE NOT EXISTS (SELECT 1 FROM families WHERE name = 'Default Family')`
+    );
     const passwordHash = await bcrypt.hash(config.adminPassword, 12);
     await pool.query(
       `INSERT INTO users (

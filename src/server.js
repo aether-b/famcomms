@@ -160,6 +160,37 @@ async function audit(req, action, details = {}, userId = req.session.userId ?? n
   );
 }
 
+let uploadCleanupRunning = false;
+async function cleanupDeletedUploads() {
+  if (uploadCleanupRunning) return;
+  uploadCleanupRunning = true;
+  try {
+    const pending = await pool.query("SELECT file_name FROM upload_file_deletions ORDER BY created_at");
+    for (const { file_name: fileName } of pending.rows) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webp$/i.test(fileName)) {
+        console.error("Refusing to delete an invalid queued upload filename:", fileName);
+        continue;
+      }
+      const retained = await pool.query("SELECT 1 FROM uploads WHERE file_name = $1", [fileName]);
+      if (retained.rowCount) {
+        await pool.query("DELETE FROM upload_file_deletions WHERE file_name = $1", [fileName]);
+        continue;
+      }
+      try {
+        await fs.unlink(path.join(uploadsDirectory, fileName));
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          console.error("Unable to delete queued upload:", fileName, error);
+          continue;
+        }
+      }
+      await pool.query("DELETE FROM upload_file_deletions WHERE file_name = $1", [fileName]);
+    }
+  } finally {
+    uploadCleanupRunning = false;
+  }
+}
+
 async function saveImageUpload(req, kind, input) {
   const id = crypto.randomUUID();
   const fileName = `${id}.webp`;
@@ -231,6 +262,9 @@ app.get("/api/uploads/:uploadId", requireUser, asyncRoute(async (req, res) => {
      WHERE id = $1 AND ($3 = FALSE OR kind = 'avatar') AND (family_id = $2 OR
        (kind = 'avatar' AND EXISTS (
          SELECT 1 FROM family_memberships m WHERE m.user_id = uploads.user_id AND m.family_id = $2
+       )) OR (kind = 'message' AND EXISTS (
+         SELECT 1 FROM messages m JOIN rooms r ON r.id = m.room_id
+         WHERE r.family_id = $2 AND m.image_url = '/api/uploads/' || uploads.id::text
        )))`,
     [uploadId, req.currentUser.family_id, Boolean(req.session.familyCode)]
   );
@@ -534,6 +568,192 @@ app.post("/api/admin/families", requireUser, requireAdmin, requirePlatformAdmin,
   }
   await audit(req, "family_created", { familyId: String(family.id), familyName: family.name });
   res.status(201).json({ family: { id: String(family.id), name: family.name, createdAt: family.created_at } });
+}));
+
+app.get("/api/admin/families/:familyId/deletion-preview", requireUser, requireAdmin, requirePlatformAdmin, asyncRoute(async (req, res) => {
+  const familyId = String(req.params.familyId);
+  if (!/^\d+$/.test(familyId)) return res.status(400).json({ error: "Invalid family." });
+  const family = await pool.query("SELECT name FROM families WHERE id = $1", [familyId]);
+  if (!family.rowCount) return res.status(404).json({ error: "Family not found." });
+  const accounts = await pool.query(
+    `SELECT u.display_name, u.email, u.is_super_admin FROM users u
+     JOIN family_memberships m ON m.user_id = u.id AND m.family_id = $1
+     WHERE NOT EXISTS (SELECT 1 FROM family_memberships other WHERE other.user_id = u.id AND other.family_id <> $1)
+     ORDER BY u.display_name, u.id`,
+    [familyId]
+  );
+  const counts = await pool.query(
+    `SELECT count(DISTINCT r.id)::int AS rooms, count(m.id)::int AS messages
+     FROM rooms r LEFT JOIN messages m ON m.room_id = r.id WHERE r.family_id = $1`,
+    [familyId]
+  );
+  res.json({
+    name: family.rows[0].name, rooms: counts.rows[0].rooms, messages: counts.rows[0].messages,
+    accounts: accounts.rows.map((row) => ({
+      displayName: row.display_name, email: row.email, isSuperAdmin: row.is_super_admin
+    }))
+  });
+}));
+
+app.delete("/api/admin/families/:familyId", requireUser, requireAdmin, requirePlatformAdmin, asyncRoute(async (req, res) => {
+  const familyId = String(req.params.familyId);
+  if (!/^\d+$/.test(familyId)) return res.status(400).json({ error: "Invalid family." });
+  const client = await pool.connect();
+  let deletedUsers = [];
+  let affectedUsers = [];
+  let deletedFiles = [];
+  let familyName;
+  try {
+    await client.query("BEGIN");
+    const family = await client.query("SELECT id, name FROM families WHERE id = $1 FOR UPDATE", [familyId]);
+    if (!family.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Family not found." });
+    }
+    familyName = family.rows[0].name;
+    if (req.body?.confirmName !== familyName) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ error: "Confirm the exact family name before deleting it." });
+    }
+    const affected = await client.query(
+      `SELECT u.id FROM users u WHERE u.family_id = $1 OR EXISTS (
+         SELECT 1 FROM family_memberships m WHERE m.user_id = u.id AND m.family_id = $1
+       ) ORDER BY u.id FOR UPDATE`,
+      [familyId]
+    );
+    affectedUsers = affected.rows.map((user) => String(user.id));
+    const inconsistent = await client.query(
+      `SELECT 1 FROM users u
+       WHERE (u.family_id = $1 OR EXISTS (
+         SELECT 1 FROM family_memberships member WHERE member.user_id = u.id AND member.family_id = $1
+       )) AND NOT EXISTS (
+         SELECT 1 FROM family_memberships primary_member
+         WHERE primary_member.user_id = u.id AND primary_member.family_id = u.family_id
+       ) LIMIT 1`,
+      [familyId]
+    );
+    if (inconsistent.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "A user has an inconsistent family assignment. Correct it before deleting this family." });
+    }
+    const exclusive = await client.query(
+      `SELECT u.id, u.is_super_admin FROM users u
+       JOIN family_memberships m ON m.user_id = u.id AND m.family_id = $1
+       WHERE NOT EXISTS (SELECT 1 FROM family_memberships other WHERE other.user_id = u.id AND other.family_id <> $1)`,
+      [familyId]
+    );
+    if (exclusive.rows.some((user) => user.is_super_admin)) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "Add each platform administrator to another family before deleting their last family." });
+    }
+    deletedUsers = exclusive.rows.map((user) => String(user.id));
+    const references = await client.query(
+      `SELECT
+        EXISTS (SELECT 1 FROM rooms r WHERE r.family_id <> $1 AND r.created_by = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM messages m JOIN rooms r ON r.id = m.room_id
+                WHERE r.family_id <> $1 AND m.user_id = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM message_reads mr JOIN messages m ON m.id = mr.message_id JOIN rooms r ON r.id = m.room_id
+                WHERE r.family_id <> $1 AND mr.user_id = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM message_pins p JOIN messages m ON m.id = p.message_id JOIN rooms r ON r.id = m.room_id
+                WHERE r.family_id <> $1 AND p.pinned_by = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM uploads u WHERE u.family_id <> $1 AND u.user_id = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM uploads u JOIN messages m ON m.image_url = '/api/uploads/' || u.id::text
+                JOIN rooms r ON r.id = m.room_id
+                WHERE r.family_id <> $1 AND u.user_id = ANY($2::bigint[])) OR
+        EXISTS (SELECT 1 FROM family_registration_links l WHERE l.family_id <> $1 AND l.created_by = ANY($2::bigint[]))
+        AS has_references`,
+      [familyId, deletedUsers]
+    );
+    if (references.rows[0].has_references) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({
+        error: "An account that would be deleted is referenced by another family's history or data. Add it to another family or resolve those references first."
+      });
+    }
+    await client.query("SELECT id FROM rooms WHERE family_id = $1 ORDER BY id FOR UPDATE", [familyId]);
+    await client.query("SELECT set_config('familycomms.deleting_family', $1, true)", [familyId]);
+    await client.query("DELETE FROM rooms WHERE family_id = $1", [familyId]);
+    await client.query("DELETE FROM family_memberships WHERE family_id = $1", [familyId]);
+    await client.query(
+      `UPDATE users SET family_id = (
+         SELECT family_id FROM family_memberships WHERE user_id = users.id ORDER BY family_id LIMIT 1
+       ) WHERE family_id = $1 AND NOT (id = ANY($2::bigint[]))`,
+      [familyId, deletedUsers]
+    );
+    await client.query(
+      `UPDATE uploads u SET family_id = (
+         SELECT min(r.family_id) FROM messages m JOIN rooms r ON r.id = m.room_id
+         WHERE m.image_url = '/api/uploads/' || u.id::text
+       )
+       WHERE u.family_id = $1 AND u.kind = 'message' AND EXISTS (
+         SELECT 1 FROM messages m WHERE m.image_url = '/api/uploads/' || u.id::text
+       )`,
+      [familyId]
+    );
+    await client.query(
+      `UPDATE uploads u SET family_id = owner.family_id
+       FROM users owner WHERE u.family_id = $1 AND u.kind = 'avatar'
+       AND u.user_id = owner.id AND NOT (owner.id = ANY($2::bigint[]))`,
+      [familyId, deletedUsers]
+    );
+    const uploads = await client.query("SELECT file_name FROM uploads WHERE family_id = $1 FOR UPDATE", [familyId]);
+    if (uploads.rows.some((row) => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webp$/i.test(row.file_name))) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "An upload has an invalid filename. Resolve it before deleting this family." });
+    }
+    deletedFiles = uploads.rows.map((row) => row.file_name);
+    await client.query(
+      "INSERT INTO upload_file_deletions (file_name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+      [deletedFiles]
+    );
+    await client.query("DELETE FROM uploads WHERE family_id = $1", [familyId]);
+    await client.query("DELETE FROM family_registration_links WHERE family_id = $1", [familyId]);
+    await client.query("UPDATE audit_logs SET family_id = NULL WHERE family_id = $1", [familyId]);
+    await client.query("UPDATE audit_logs SET user_id = NULL WHERE user_id = ANY($1::bigint[])", [deletedUsers]);
+    await client.query(
+      "DELETE FROM sessions WHERE sess->>'familyId' = $1 OR sess->>'userId' = ANY($2::text[])",
+      [familyId, deletedUsers]
+    );
+    await client.query("DELETE FROM users WHERE id = ANY($1::bigint[])", [deletedUsers]);
+    await client.query("DELETE FROM families WHERE id = $1", [familyId]);
+    if (familyName.toLowerCase() === "default family") {
+      await client.query("INSERT INTO app_migrations (name) VALUES ('default_family_deleted') ON CONFLICT DO NOTHING");
+    }
+    await client.query(
+      `INSERT INTO audit_logs (user_id, family_id, action, ip_address, details)
+       VALUES ($1, NULL, 'family_deleted', $2, $3)`,
+      [req.currentUser.id, getIp(req), { familyId, familyName, deletedAccountCount: deletedUsers.length }]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  let cleanupPending = null;
+  try {
+    await cleanupDeletedUploads();
+    const pending = await pool.query(
+      "SELECT count(*)::int AS count FROM upload_file_deletions WHERE file_name = ANY($1::text[])",
+      [deletedFiles]
+    );
+    cleanupPending = pending.rows[0].count;
+  } catch (error) {
+    console.error("Family was deleted, but upload cleanup could not be completed:", error);
+  }
+  for (const socket of io.sockets.sockets.values()) {
+    if (String(socket.request.session?.familyId) === familyId ||
+        affectedUsers.includes(String(socket.request.session?.userId))) {
+      if (socket.request.sessionID === req.sessionID && socket.id === req.body?.socketId) {
+        if (String(socket.request.session.familyId) === familyId) socket.disconnect(true);
+        continue;
+      }
+      socket.emit("account:changed");
+      socket.disconnect(true);
+    }
+  }
+  res.json({ ok: true, cleanupPending });
 }));
 
 app.patch("/api/admin/families/:familyId/code", requireUser, requireAdmin, asyncRoute(async (req, res) => {
@@ -1439,6 +1659,11 @@ async function sendPendingFamilyDigests() {
         const client = await pool.connect();
         try {
           await client.query("BEGIN");
+          const currentFamily = await client.query("SELECT id FROM families WHERE id = $1 FOR KEY SHARE", [family.id]);
+          if (!currentFamily.rowCount) {
+            await client.query("ROLLBACK");
+            continue;
+          }
           const created = await client.query(
             `INSERT INTO family_digest_batches (family_id, start_message_id, last_message_id)
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING family_id`,
@@ -1461,6 +1686,7 @@ async function sendPendingFamilyDigests() {
         }
         batch = await pool.query("SELECT start_message_id, last_message_id FROM family_digest_batches WHERE family_id = $1", [family.id]);
       }
+      if (!batch.rowCount) continue;
       const recipients = await pool.query(
         `SELECT u.id, u.email FROM family_digest_recipients d
          JOIN users u ON u.id = d.user_id
@@ -1508,6 +1734,11 @@ async function sendPendingFamilyDigests() {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+        const currentFamily = await client.query("SELECT id FROM families WHERE id = $1 FOR KEY SHARE", [family.id]);
+        if (!currentFamily.rowCount) {
+          await client.query("ROLLBACK");
+          continue;
+        }
         await client.query(
           `INSERT INTO family_digest_state (family_id, last_message_id) VALUES ($1, $2)
            ON CONFLICT (family_id) DO UPDATE
@@ -1531,6 +1762,11 @@ async function sendPendingFamilyDigests() {
 }
 
 await initializeDatabase();
+await cleanupDeletedUploads();
+const uploadCleanupTimer = setInterval(() => {
+  cleanupDeletedUploads().catch((error) => console.error("Unable to process queued upload deletions:", error));
+}, 5 * 60 * 1000);
+uploadCleanupTimer.unref();
 const digestTimer = setInterval(sendPendingFamilyDigests, config.digestIntervalMs);
 digestTimer.unref();
 server.listen(config.port, "0.0.0.0", () => {

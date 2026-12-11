@@ -1055,6 +1055,48 @@ async function loadAdmin() {
       }
     });
     actions.append(code, save);
+    if (state.user.isSuperAdmin) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "room-delete";
+      remove.textContent = "Delete family";
+      remove.addEventListener("click", async () => {
+        remove.disabled = true;
+        try {
+          const preview = await request(`/api/admin/families/${family.id}/deletion-preview`);
+          if (preview.accounts.some((account) => account.isSuperAdmin)) {
+            window.alert("Add every platform administrator to another family before deleting their last family.");
+            return;
+          }
+          const accounts = preview.accounts.length
+            ? preview.accounts.map((account) => `${account.displayName} (${account.email})`).join("\n")
+            : "None";
+          const confirmation = window.prompt(
+            `Permanently delete "${preview.name}", its ${preview.rooms} room(s), ${preview.messages} message(s), and unused chat images?\n\n` +
+            `Accounts with no other family will also be deleted:\n${accounts}\n\n` +
+            `This cannot be undone. Memberships may change before deletion. Type the exact family name to confirm:`
+          );
+          if (confirmation === null) return;
+          if (confirmation !== preview.name) {
+            window.alert("Family name did not match; nothing was deleted.");
+            return;
+          }
+          const result = await request(`/api/admin/families/${family.id}`, {
+            method: "DELETE", body: JSON.stringify({ confirmName: confirmation, socketId: state.socket?.id })
+          });
+          if (result.cleanupPending === null || result.cleanupPending > 0) {
+            window.alert("Family deleted, but some image files could not yet be removed. Cleanup will retry automatically.");
+          }
+          if (state.user.familyId === family.id) location.reload();
+          else await loadAdmin();
+        } catch (error) {
+          window.alert(error.message);
+        } finally {
+          remove.disabled = false;
+        }
+      });
+      actions.append(remove);
+    }
     item.append(name, actions);
     families.append(item);
   }
