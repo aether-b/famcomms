@@ -20,13 +20,38 @@
         <label id="password-label">Password <input id="password" name="password" type="password" autocomplete="current-password" required></label>
         <label id="family-name-label" class="hidden">Family <input id="family-code-family" maxlength="80" autocomplete="off"></label>
         <label id="family-code-label" class="hidden">Family Code <input id="family-code" minlength="12" maxlength="256" autocomplete="off"></label>
-        <label id="family-identity-label" class="hidden">Choose your identity <select id="family-identity"></select></label>
+        <label id="guest-name-label" class="hidden">Temporary name <input id="guest-name" minlength="2" maxlength="80" autocomplete="nickname"></label>
         <p id="auth-error" class="error" role="alert"></p>
         <button type="submit" id="auth-submit">Sign in</button>
       </form>
       <button id="forgot-password" class="text-button" type="button">Forgot password?</button>
       <button id="family-code-login" class="text-button" type="button">Sign in with a family code</button>
       <button id="back-to-login" class="text-button hidden" type="button">Back to sign in</button>
+    </section>
+
+    <section id="join-view" class="hidden card auth-card">
+      <h1>Join a family</h1>
+      <p id="join-description"></p>
+      <p id="join-message" role="status"></p>
+      <div id="join-current" class="hidden">
+        <p id="join-current-user"></p>
+        <button id="join-current-button" type="button">Join family</button>
+        <button id="join-signout" class="text-button" type="button">Sign in as another user</button>
+      </div>
+      <div id="join-options" class="hidden">
+        <h2>Already have an account?</h2>
+        <form id="join-signin-form">
+          <label>Email <input id="join-signin-email" type="email" autocomplete="email" required></label>
+          <label>Password <input id="join-signin-password" type="password" autocomplete="current-password" required></label>
+          <button type="submit">Sign in and join</button>
+        </form>
+        <h2>New member</h2>
+        <form id="join-register-form">
+          <label>Name <input id="join-name" minlength="2" maxlength="80" autocomplete="name" required></label>
+          <label>Email <input id="join-email" type="email" maxlength="320" autocomplete="email" required></label>
+          <button type="submit">Send verification email</button>
+        </form>
+      </div>
     </section>
 
     <section id="chat-view" class="hidden chat-layout">
@@ -48,6 +73,12 @@
       </aside>
       <section class="card conversation">
         <div class="section-heading"><div><h1 id="room-title">Choose a room</h1><p id="room-note">Create or select a room to begin.</p></div></div>
+        <details id="pins-panel" class="pins-panel hidden">
+          <summary id="pins-summary">Pinned messages</summary>
+          <p id="pins-status" role="status"></p>
+          <button id="retry-pins" class="secondary hidden" type="button">Retry loading pins</button>
+          <div id="pinned-messages" class="pinned-messages"></div>
+        </details>
         <form id="search-form" class="inline-form">
           <input id="search-input" type="search" maxlength="200" placeholder="Search this room" aria-label="Search this room" disabled required>
           <button type="submit" disabled>Search</button>
@@ -57,6 +88,9 @@
           <div id="search-messages" class="search-messages"></div>
           <button id="more-search" class="secondary hidden" type="button">More results</button>
         </section>
+        <div id="read-error" class="read-error hidden" role="alert">
+          Could not save read receipts. <button id="retry-reads" class="text-button" type="button">Retry</button>
+        </div>
         <button id="load-older-messages" class="secondary load-older hidden" type="button">Load older messages</button>
         <div id="messages" class="messages" aria-live="polite"></div>
         <form id="message-form" class="message-form">
@@ -81,6 +115,16 @@
             </form>
             <div id="families" class="data-list"></div>
           </section>
+          <h2>Family registration link</h2>
+          <form id="registration-link-form">
+            <label>Family <select id="registration-family" required></select></label>
+            <label>Maximum members <input id="registration-limit" type="number" min="1" max="10000" value="10" required></label>
+            <button type="submit">Generate 24-hour link</button>
+            <p id="registration-link-message" role="status"></p>
+            <label id="registration-url-label" class="hidden">Copy and share this link
+              <input id="registration-url" type="text" readonly>
+            </label>
+          </form>
           <h2>Invite a user</h2>
           <form id="invite-form">
             <label>Name <input id="invite-name" maxlength="80" required></label>

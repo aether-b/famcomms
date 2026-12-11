@@ -58,6 +58,26 @@ const schema = `
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
+  CREATE TABLE IF NOT EXISTS family_registration_links (
+    id BIGSERIAL PRIMARY KEY,
+    family_id BIGINT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    created_by BIGINT NOT NULL REFERENCES users(id),
+    token_hash TEXT NOT NULL UNIQUE,
+    max_uses INTEGER NOT NULL CHECK (max_uses > 0),
+    uses_count INTEGER NOT NULL DEFAULT 0 CHECK (uses_count >= 0 AND uses_count <= max_uses),
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE TABLE IF NOT EXISTS family_registration_verifications (
+    id BIGSERIAL PRIMARY KEY,
+    link_id BIGINT NOT NULL REFERENCES family_registration_links(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (link_id, email)
+  );
+
   CREATE TABLE IF NOT EXISTS password_resets (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
@@ -167,7 +187,35 @@ const schema = `
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   ALTER TABLE messages ADD COLUMN IF NOT EXISTS image_url TEXT;
+  ALTER TABLE messages ALTER COLUMN user_id DROP NOT NULL;
+  ALTER TABLE messages ADD COLUMN IF NOT EXISTS guest_name TEXT;
+  ALTER TABLE messages ADD COLUMN IF NOT EXISTS guest_id UUID;
+  DO $$
+  BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint
+      WHERE conname = 'messages_author_check' AND conrelid = 'messages'::regclass
+    ) THEN
+      ALTER TABLE messages ADD CONSTRAINT messages_author_check CHECK (
+        (user_id IS NOT NULL AND guest_name IS NULL AND guest_id IS NULL) OR
+        (user_id IS NULL AND guest_name IS NOT NULL AND guest_id IS NOT NULL)
+      );
+    END IF;
+  END $$;
   CREATE INDEX IF NOT EXISTS messages_room_created_idx ON messages(room_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS message_reads (
+    message_id BIGINT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (message_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS message_pins (
+    message_id BIGINT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    pinned_by BIGINT NOT NULL REFERENCES users(id),
+    pinned_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
 
   CREATE TABLE IF NOT EXISTS family_digest_state (
     family_id BIGINT PRIMARY KEY REFERENCES families(id) ON DELETE CASCADE,
@@ -181,6 +229,18 @@ const schema = `
   LEFT JOIN messages m ON m.room_id = r.id
   GROUP BY f.id
   ON CONFLICT (family_id) DO NOTHING;
+
+  CREATE TABLE IF NOT EXISTS family_digest_batches (
+    family_id BIGINT PRIMARY KEY REFERENCES families(id) ON DELETE CASCADE,
+    start_message_id BIGINT NOT NULL,
+    last_message_id BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS family_digest_recipients (
+    family_id BIGINT NOT NULL REFERENCES family_digest_batches(family_id) ON DELETE CASCADE,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    delivered_at TIMESTAMPTZ,
+    PRIMARY KEY (family_id, user_id)
+  );
 
   CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGSERIAL PRIMARY KEY,
@@ -242,12 +302,13 @@ export async function initializeDatabase() {
 
 export function publicUser(row) {
   return {
-    id: String(row.id),
+    id: row.guest_id ? `guest:${row.guest_id}` : String(row.id),
     email: row.email,
     displayName: row.display_name,
     isAdmin: row.is_admin,
     isSuperAdmin: row.is_super_admin,
     isActive: row.is_active,
+    isGuest: Boolean(row.guest_id),
     familyId: row.family_id ? String(row.family_id) : null,
     familyName: row.family_name ?? null,
     avatarUrl: row.avatar_url ?? null

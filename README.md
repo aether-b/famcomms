@@ -34,15 +34,23 @@ The app port is bound to `127.0.0.1:3000`, so production visitors cannot bypass 
 
 The initial account is a platform administrator. It can create families, invite users, add or remove family memberships, set family-admin roles separately for each membership, and delete any chatroom. A family administrator can manage users and rooms only within its currently selected family. A user must retain at least one family membership. Family-code sessions remain restricted to the family used to sign in.
 
+In Administration, a family administrator can generate a shareable registration link for the current family, choosing a usage limit from 1 to 10,000. The link expires after 24 hours or when its limit is reached. Existing users sign in to join; new users receive an email verification link and set a password after verifying their address. Verification must be completed while the family link is still valid and has a free use; requesting an email does not reserve a place. Joining uses one place, but an existing member joining the same family again does not. New memberships have the regular member role. Anyone with the link can use it, so share it carefully. Email verification requires working SMTP and a public `APP_URL`. Existing individual invitations remain unchanged.
+
 On first startup after upgrading, existing users' family assignments and roles are copied into memberships; existing accounts, rooms, and messages are retained. Before upgrading, back up both the PostgreSQL data and uploads volume, and test the backup and upgrade on a separate deployment. Do not remove the existing volumes.
 
 The integration test requires `TEST_DATABASE_URL` pointing to an empty, disposable PostgreSQL database. Run `npm test` with that variable set; without it, the database test is skipped.
 
-Families can also set a code of at least 12 characters. A member may use that code from the sign-in page, select an active family identity, and receive a two-hour temporary session restricted to the family's `Sala` room. Family-code sessions cannot use administration features or access/create other rooms. `Sala` is automatically created, pinned first, protected from deletion, and accepts plain text without hyperlinks; other rooms are ordered by their latest message activity.
+Families can also set a code of at least 12 characters. Anyone with the code can enter a temporary name on the sign-in page and receive a two-hour session restricted to the family's `Sala` room. Their messages are marked as unregistered, even if the name matches a member. Family-code sessions cannot change profiles, use administration features, or access/create other rooms. Existing family-code sessions must sign in again after this change; older messages keep their existing attribution. `Sala` is automatically created, pinned first, protected from deletion, and accepts plain text without hyperlinks; other rooms are ordered by their latest message activity.
+
+The database migration preserves existing messages and adds guest author information. Back up the database before upgrading; older app versions cannot display messages posted by guests after this upgrade.
 
 Non-`Sala` rooms support safe clickable links, simple `**bold**`/`*italic*` formatting, and uploaded images. Images are limited to 8 MB and normalized to resized WebP files. Users can also upload profile pictures. All media is private to authenticated members of the same family. Message bubbles show sender IP addresses linked to an external IP geolocation lookup.
 
-Chat history loads 30 messages per page with an older-history button. Search within the selected room to find matching text throughout its history; results are paginated and case-insensitive. New family chat messages are compiled every five minutes and emailed to active family members with direct room links. `DIGEST_INTERVAL_MS` can override the interval, but production should retain `300000`.
+Chat history loads 30 messages per page with an older-history button. Search within the selected room to find matching text throughout its history; results are paginated and case-insensitive. Signed-in members can pin or unpin individual messages in each room; temporary family-code sessions can view pins in Sala but cannot change them.
+
+New family chat messages are compiled every five minutes into one family-addressed email, with active family members in BCC and direct room links. If the mail server accepts only some recipients, the same batch is retried only for those not accepted; new messages wait for the next batch. A lost mail-server response or a crash after acceptance can still cause duplicates. `DIGEST_INTERVAL_MS` can override the interval, but production should retain `300000`.
+
+Messages show the names of members who have viewed them in an active tab, including when a message appears in search results. A sender's own messages and temporary family-code sessions do not create read receipts. Receipts start when this feature is deployed; previous views cannot be recovered. The database adds a separate receipt table without altering existing messages.
 
 ## Mail server
 

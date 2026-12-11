@@ -31,6 +31,20 @@ export async function sendInvitation(email, displayName, token) {
   });
 }
 
+export async function sendRegistrationVerification(email, displayName, familyName, token) {
+  if (!config.emailNotificationsEnabled) {
+    throw new Error("Email notifications are disabled; registration verification emails cannot be sent.");
+  }
+  const verifyUrl = `${config.appUrl}/?verify=${encodeURIComponent(token)}`;
+  await mailer.sendMail({
+    from: config.mailFrom,
+    to: email,
+    subject: "Verify your Family Connect registration",
+    text: `Hello ${displayName},\n\nVerify your email and set a password to join ${familyName}:\n${verifyUrl}\n\nComplete registration before the family link expires or reaches its usage limit. If you did not request this, ignore this email.`,
+    html: `<p>Hello ${escapeHtml(displayName)},</p><p>Verify your email and set a password to join ${escapeHtml(familyName)}.</p><p><a href="${escapeHtml(verifyUrl)}">Verify email and register</a></p><p>Complete registration before the family link expires or reaches its usage limit. If you did not request this, ignore this email.</p>`
+  });
+}
+
 export async function notifyRoomCreated(users, room) {
   if (!config.emailNotificationsEnabled) return [];
   return Promise.allSettled(
@@ -59,26 +73,26 @@ export async function sendPasswordReset(email, displayName, token) {
   });
 }
 
-export async function sendFamilyDigest(email, displayName, familyName, rooms) {
+export async function sendFamilyDigest(emails, familyName, rooms) {
   if (!config.emailNotificationsEnabled) return;
   const textSections = rooms.map((room) => {
     const messages = room.messages.map((message) =>
-      `- ${message.displayName}: ${message.body || "[Image]"}`
+      `- ${message.displayName}${message.isGuest ? " (unregistered)" : ""}: ${message.body || "[Image]"}`
     ).join("\n");
     return `${room.name}\n${messages}\n${config.appUrl}/?room=${encodeURIComponent(room.id)}`;
   }).join("\n\n");
   const htmlSections = rooms.map((room) => {
     const messages = room.messages.map((message) =>
-      `<li><strong>${escapeHtml(message.displayName)}:</strong> ${escapeHtml(message.body || "[Image]")}</li>`
+      `<li><strong>${escapeHtml(message.displayName)}${message.isGuest ? " (unregistered)" : ""}:</strong> ${escapeHtml(message.body || "[Image]")}</li>`
     ).join("");
     const roomUrl = `${config.appUrl}/?room=${encodeURIComponent(room.id)}`;
     return `<h3>${escapeHtml(room.name)}</h3><ul>${messages}</ul><p><a href="${escapeHtml(roomUrl)}">Open ${escapeHtml(room.name)}</a></p>`;
   }).join("");
-  await mailer.sendMail({
+  return mailer.sendMail({
     from: config.mailFrom,
-    to: email,
+    bcc: emails,
     subject: `${familyName}: new family chat messages`,
-    text: `Hello ${displayName},\n\n${textSections}`,
-    html: `<p>Hello ${escapeHtml(displayName)},</p>${htmlSections}`
+    text: `Hello ${familyName} family,\n\n${textSections}`,
+    html: `<p>Hello ${escapeHtml(familyName)} family,</p>${htmlSections}`
   });
 }

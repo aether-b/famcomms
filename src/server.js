@@ -15,7 +15,7 @@ import { Server } from "socket.io";
 import { config } from "./config.js";
 import { initializeDatabase, pool, publicUser } from "./db.js";
 import {
-  notifyRoomCreated, sendFamilyDigest, sendInvitation, sendPasswordReset
+  notifyRoomCreated, sendFamilyDigest, sendInvitation, sendPasswordReset, sendRegistrationVerification
 } from "./email.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +77,12 @@ const passwordResetLimiter = rateLimit({
   standardHeaders: "draft-8",
   message: { error: "Too many password reset requests. Please try again later." }
 });
+const registrationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  standardHeaders: "draft-8",
+  message: { error: "Too many registration attempts. Please try again later." }
+});
 const apiLimiter = rateLimit({ windowMs: 60 * 1000, limit: 180, standardHeaders: "draft-8" });
 app.use("/api", apiLimiter);
 
@@ -85,6 +91,19 @@ function getIp(req) {
 }
 
 async function sessionUser(session) {
+  if (session.familyCode) {
+    const expires = new Date(session.familyCodeExpiresAt).getTime();
+    if (!session.guestId || !session.guestName || !session.familyId ||
+        !Number.isFinite(expires) || expires <= Date.now()) return null;
+    const family = await pool.query("SELECT id, name FROM families WHERE id = $1", [session.familyId]);
+    if (!family.rowCount) return null;
+    return {
+      id: null, guest_id: session.guestId, email: null, display_name: session.guestName,
+      is_admin: false, is_super_admin: false, is_active: true,
+      family_id: family.rows[0].id, family_name: family.rows[0].name, avatar_url: null
+    };
+  }
+  if (!session.userId) return null;
   const result = await pool.query(
     `SELECT u.id, u.email, u.display_name, (m.is_admin OR u.is_super_admin) AS is_admin,
             u.is_super_admin, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
@@ -99,15 +118,11 @@ async function sessionUser(session) {
 
 async function requireUser(req, res, next) {
   try {
-    if (!req.session.userId) return res.status(401).json({ error: "Please sign in." });
-    if (req.session.familyCode && new Date(req.session.familyCodeExpiresAt).getTime() <= Date.now()) {
-      req.session.destroy(() => {});
-      return res.status(401).json({ error: "This temporary family session has expired." });
-    }
+    if (!req.session.userId && !req.session.guestId) return res.status(401).json({ error: "Please sign in." });
     const user = await sessionUser(req.session);
     if (!user?.is_active) {
       req.session.destroy(() => {});
-      return res.status(401).json({ error: "Your account is no longer active." });
+      return res.status(401).json({ error: "Your session has expired or is no longer valid." });
     }
     req.currentUser = req.session.familyCode
       ? { ...user, is_admin: false, is_super_admin: false }
@@ -174,7 +189,10 @@ async function saveImageUpload(req, kind, input) {
   return { id, url: `/api/uploads/${id}` };
 }
 
-app.post("/api/profile/avatar", requireUser, upload.single("image"), asyncRoute(async (req, res) => {
+app.post("/api/profile/avatar", requireUser, (req, res, next) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions cannot update a profile." });
+  next();
+}, upload.single("image"), asyncRoute(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "Choose an image to upload." });
   const uploaded = await saveImageUpload(req, "avatar", req.file);
   await pool.query(
@@ -185,7 +203,10 @@ app.post("/api/profile/avatar", requireUser, upload.single("image"), asyncRoute(
   res.status(201).json({ avatarUrl: uploaded.url });
 }));
 
-app.post("/api/rooms/:roomId/uploads", requireUser, upload.single("image"), asyncRoute(async (req, res) => {
+app.post("/api/rooms/:roomId/uploads", requireUser, (req, res, next) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions cannot upload images." });
+  next();
+}, upload.single("image"), asyncRoute(async (req, res) => {
   const roomId = String(req.params.roomId);
   if (!/^\d+$/.test(roomId) || !req.file) {
     return res.status(400).json({ error: "Choose a room and an image to upload." });
@@ -207,22 +228,18 @@ app.get("/api/uploads/:uploadId", requireUser, asyncRoute(async (req, res) => {
   if (!/^[0-9a-f-]{36}$/i.test(uploadId)) return res.status(404).json({ error: "Image not found." });
   const result = await pool.query(
     `SELECT file_name FROM uploads
-     WHERE id = $1 AND (family_id = $2 OR
+     WHERE id = $1 AND ($3 = FALSE OR kind = 'avatar') AND (family_id = $2 OR
        (kind = 'avatar' AND EXISTS (
          SELECT 1 FROM family_memberships m WHERE m.user_id = uploads.user_id AND m.family_id = $2
        )))`,
-    [uploadId, req.currentUser.family_id]
+    [uploadId, req.currentUser.family_id, Boolean(req.session.familyCode)]
   );
   if (result.rowCount === 0) return res.status(404).json({ error: "Image not found." });
   res.type("webp").sendFile(path.join(uploadsDirectory, result.rows[0].file_name));
 }));
 
 app.get("/api/session", asyncRoute(async (req, res) => {
-  if (!req.session.userId) return res.json({ user: null });
-  if (req.session.familyCode && new Date(req.session.familyCodeExpiresAt).getTime() <= Date.now()) {
-    req.session.destroy(() => {});
-    return res.json({ user: null });
-  }
+  if (!req.session.userId && !req.session.guestId) return res.json({ user: null });
   const row = await sessionUser(req.session);
   if (!row?.is_active) {
     req.session.destroy(() => {});
@@ -320,41 +337,20 @@ async function findFamilyByNameAndCode(familyName, code) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-app.post("/api/family-code/identities", familyCodeLimiter, asyncRoute(async (req, res) => {
+app.post("/api/family-code/login", familyCodeLimiter, asyncRoute(async (req, res) => {
   const code = String(req.body.code ?? "").trim().toLocaleLowerCase();
   const familyName = String(req.body.familyName ?? "").trim();
+  const guestName = String(req.body.guestName ?? "").trim();
   if (code.trim().length < 12 || code.trim().length > 256) {
     return res.status(400).json({ error: "Family code must contain at least 12 characters." });
+  }
+  if (guestName.length < 2 || guestName.length > 80 || /[\u0000-\u001f\u007f-\u009f]/.test(guestName)) {
+    return res.status(400).json({ error: "Enter a temporary name containing 2 to 80 characters without control characters." });
   }
   const family = await findFamilyByNameAndCode(familyName, code);
   if (!family) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     return res.status(401).json({ error: "Family and code do not match." });
-  }
-  const users = await pool.query(
-    `SELECT u.id, u.display_name FROM users u
-     JOIN family_memberships m ON m.user_id = u.id
-     WHERE m.family_id = $1 AND u.is_active ORDER BY u.display_name`,
-    [family.id]
-  );
-  res.json({
-    family: { id: String(family.id), name: family.name },
-    identities: users.rows.map((user) => ({
-      id: String(user.id), displayName: user.display_name
-    }))
-  });
-}));
-
-app.post("/api/family-code/login", familyCodeLimiter, asyncRoute(async (req, res) => {
-  const code = String(req.body.code ?? "").trim().toLocaleLowerCase();
-  const familyName = String(req.body.familyName ?? "").trim();
-  const identityId = String(req.body.identityId ?? "");
-  if (code.trim().length < 12 || code.trim().length > 256) {
-    return res.status(400).json({ error: "Family code must contain at least 12 characters." });
-  }
-  const family = await findFamilyByNameAndCode(familyName, code);
-  if (!family || !/^\d+$/.test(identityId)) {
-    return res.status(401).json({ error: "Family, code, or identity is invalid." });
   }
   const sala = await pool.query(
     `SELECT r.id, r.name, r.family_id
@@ -365,46 +361,36 @@ app.post("/api/family-code/login", familyCodeLimiter, asyncRoute(async (req, res
   if (sala.rowCount === 0) {
     return res.status(409).json({ error: "This family does not have an active Sala room yet." });
   }
-  const identity = await pool.query(
-    `SELECT u.id, u.email, u.display_name, u.is_active, m.family_id, u.avatar_url, f.name AS family_name
-     FROM users u JOIN family_memberships m ON m.user_id = u.id
-     JOIN families f ON f.id = m.family_id
-     WHERE u.id = $1 AND m.family_id = $2 AND u.is_active`,
-    [identityId, family.id]
-  );
-  if (identity.rowCount === 0) {
-    return res.status(401).json({ error: "Invalid family code or identity." });
-  }
-  const user = identity.rows[0];
+  const guestId = crypto.randomUUID();
   const expiresAt = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
-  req.session.regenerate((error) => {
-    if (error) return res.status(500).json({ error: "Unable to create a temporary session." });
-    req.session.cookie.maxAge = 2 * 60 * 60 * 1000;
-    req.session.userId = String(user.id);
-    req.session.familyId = String(user.family_id);
-    req.session.familyCode = true;
-    req.session.familyCodeExpiresAt = expiresAt;
-    req.session.isAdmin = false;
-    req.session.isSuperAdmin = false;
-    req.session.save(async (saveError) => {
-      if (saveError) return res.status(500).json({ error: "Unable to create a temporary session." });
-      await audit(req, "family_code_login", {
-        familyId: String(user.family_id), temporaryUntil: expiresAt
-      }, user.id);
-      res.json({
-        user: {
-          ...publicUser({ ...user, is_admin: false, is_super_admin: false }),
-          isFamilyCode: true,
-          familyCodeExpiresAt: expiresAt
-        }
-      });
-    });
+  await new Promise((resolve, reject) => req.session.regenerate((error) => error ? reject(error) : resolve()));
+  req.session.cookie.maxAge = 2 * 60 * 60 * 1000;
+  req.session.guestId = guestId;
+  req.session.guestName = guestName;
+  req.session.familyId = String(family.id);
+  req.session.familyCode = true;
+  req.session.familyCodeExpiresAt = expiresAt;
+  req.session.isAdmin = false;
+  req.session.isSuperAdmin = false;
+  await new Promise((resolve, reject) => req.session.save((error) => error ? reject(error) : resolve()));
+  await audit(req, "family_code_login", {
+    familyId: String(family.id), guestName, temporaryUntil: expiresAt
+  }, null);
+  res.json({
+    user: {
+      ...publicUser({
+        id: null, guest_id: guestId, email: null, display_name: guestName, is_admin: false,
+        is_super_admin: false, is_active: true, family_id: family.id, family_name: family.name
+      }),
+      isFamilyCode: true,
+      familyCodeExpiresAt: expiresAt
+    }
   });
 }));
 
 app.post("/api/logout", requireUser, asyncRoute(async (req, res) => {
   const userId = req.session.userId;
-  await audit(req, "logout", {}, userId);
+  await audit(req, "logout", req.session.familyCode ? { guestName: req.session.guestName } : {}, userId);
   req.session.destroy((error) => {
     if (error) return res.status(500).json({ error: "Unable to sign out." });
     res.clearCookie("familycomms.sid").json({ ok: true });
@@ -575,6 +561,31 @@ app.patch("/api/admin/families/:familyId/code", requireUser, requireAdmin, async
     }
   }
   res.json({ family: { id: String(result.rows[0].id), name: result.rows[0].name } });
+}));
+
+app.post("/api/admin/registration-links", requireUser, requireAdmin, asyncRoute(async (req, res) => {
+  const familyId = String(req.body.familyId ?? "");
+  const maxUses = req.body.maxUses;
+  if (!/^\d+$/.test(familyId) || !Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10000) {
+    return res.status(400).json({ error: "Choose a family and a usage limit between 1 and 10,000." });
+  }
+  if (!req.currentUser.is_super_admin && familyId !== String(req.currentUser.family_id)) {
+    return res.status(403).json({ error: "You can only create links for your current family." });
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  const result = await pool.query(
+    `INSERT INTO family_registration_links (family_id, created_by, token_hash, max_uses, expires_at)
+     SELECT id, $2, $3, $4, NOW() + INTERVAL '1 day' FROM families WHERE id = $1
+     RETURNING id, expires_at`,
+    [familyId, req.currentUser.id, tokenHash, maxUses]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: "Family not found." });
+  await audit(req, "family_registration_link_created", { familyId, linkId: String(result.rows[0].id), maxUses });
+  res.status(201).json({
+    url: `${config.appUrl}/?join=${encodeURIComponent(token)}`,
+    expiresAt: result.rows[0].expires_at
+  });
 }));
 
 app.get("/api/admin/users", requireUser, requireAdmin, asyncRoute(async (req, res) => {
@@ -765,6 +776,179 @@ app.delete("/api/admin/users/:userId/families/:familyId", requireUser, requireAd
   res.json({ ok: true });
 }));
 
+function registrationTokenHash(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+async function lockAvailableRegistrationLink(client, linkId) {
+  const locked = await client.query("SELECT id FROM family_registration_links WHERE id = $1 FOR UPDATE", [linkId]);
+  if (!locked.rowCount) return null;
+  const available = await client.query(
+    `SELECT l.id, l.family_id, f.name AS family_name
+     FROM family_registration_links l JOIN families f ON f.id = l.family_id
+     WHERE l.id = $1 AND l.expires_at > clock_timestamp() AND l.uses_count < l.max_uses`,
+    [linkId]
+  );
+  return available.rows[0] ?? null;
+}
+
+const invalidRegistrationLink = "This family registration link is invalid, expired, or has reached its limit.";
+
+app.get("/api/family-registration/:token", registrationLimiter, asyncRoute(async (req, res) => {
+  const result = await pool.query(
+    `SELECT f.name, l.expires_at FROM family_registration_links l JOIN families f ON f.id = l.family_id
+     WHERE l.token_hash = $1 AND l.expires_at > NOW() AND l.uses_count < l.max_uses`,
+    [registrationTokenHash(req.params.token)]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: invalidRegistrationLink });
+  res.json({ familyName: result.rows[0].name, expiresAt: result.rows[0].expires_at });
+}));
+
+app.post("/api/family-registration/:token/join", registrationLimiter, requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Sign in with a registered account to join." });
+  const client = await pool.connect();
+  let link;
+  let added;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query("SELECT id FROM family_registration_links WHERE token_hash = $1",
+      [registrationTokenHash(req.params.token)]);
+    link = found.rowCount ? await lockAvailableRegistrationLink(client, found.rows[0].id) : null;
+    if (!link) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: invalidRegistrationLink });
+    }
+    const membership = await client.query(
+      `INSERT INTO family_memberships (user_id, family_id, is_admin) VALUES ($1, $2, FALSE)
+       ON CONFLICT DO NOTHING RETURNING user_id`,
+      [req.currentUser.id, link.family_id]
+    );
+    added = membership.rowCount > 0;
+    if (added) await client.query("UPDATE family_registration_links SET uses_count = uses_count + 1 WHERE id = $1", [link.id]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (added) await audit(req, "family_registration_joined", { familyId: String(link.family_id), linkId: String(link.id) });
+  res.json({ familyId: String(link.family_id), familyName: link.family_name, alreadyMember: !added });
+}));
+
+app.post("/api/family-registration/:token/verify-email", registrationLimiter, asyncRoute(async (req, res) => {
+  const email = String(req.body.email ?? "").trim().toLowerCase();
+  const displayName = String(req.body.displayName ?? "").trim();
+  if (email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+      displayName.length < 2 || displayName.length > 80) {
+    return res.status(400).json({ error: "Enter a valid email and a name between 2 and 80 characters." });
+  }
+  if (!config.emailNotificationsEnabled) {
+    return res.status(503).json({ error: "Email verification is unavailable because email notifications are disabled." });
+  }
+  const token = crypto.randomBytes(32).toString("hex");
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const link = await client.query(
+      `SELECT l.id, f.name FROM family_registration_links l JOIN families f ON f.id = l.family_id
+       WHERE l.token_hash = $1 AND l.expires_at > clock_timestamp() AND l.uses_count < l.max_uses`,
+      [registrationTokenHash(req.params.token)]
+    );
+    if (!link.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: invalidRegistrationLink });
+    }
+    if ((await client.query("SELECT 1 FROM users WHERE email = $1", [email])).rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "An account with that email already exists. Sign in to join instead." });
+    }
+    await client.query(
+      `INSERT INTO family_registration_verifications (link_id, email, display_name, token_hash)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (link_id, email) DO UPDATE
+       SET display_name = EXCLUDED.display_name, token_hash = EXCLUDED.token_hash, created_at = NOW()`,
+      [link.rows[0].id, email, displayName, registrationTokenHash(token)]
+    );
+    try {
+      await sendRegistrationVerification(email, displayName, link.rows[0].name, token);
+    } catch (error) {
+      console.error("Unable to send registration verification:", error);
+      await client.query("ROLLBACK");
+      return res.status(503).json({ error: "Unable to send the verification email. Please try again later." });
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  res.status(202).json({ message: "Check your email to verify your address and set a password before the family link expires or reaches its limit." });
+}));
+
+app.get("/api/family-registration-verifications/:token", registrationLimiter, asyncRoute(async (req, res) => {
+  const result = await pool.query(
+    `SELECT v.email, v.display_name, f.name AS family_name
+     FROM family_registration_verifications v
+     JOIN family_registration_links l ON l.id = v.link_id JOIN families f ON f.id = l.family_id
+     WHERE v.token_hash = $1 AND l.expires_at > NOW() AND l.uses_count < l.max_uses`,
+    [registrationTokenHash(req.params.token)]
+  );
+  if (!result.rowCount) return res.status(404).json({ error: invalidRegistrationLink });
+  res.json({ email: result.rows[0].email, displayName: result.rows[0].display_name, familyName: result.rows[0].family_name });
+}));
+
+app.post("/api/family-registration-verifications/:token", registrationLimiter, asyncRoute(async (req, res) => {
+  const password = String(req.body.password ?? "");
+  if (password.length < 12 || password.length > 128) {
+    return res.status(400).json({ error: "Password must contain 12 to 128 characters." });
+  }
+  const tokenHash = registrationTokenHash(req.params.token);
+  const passwordHash = await bcrypt.hash(password, 12);
+  const client = await pool.connect();
+  let link;
+  let user;
+  try {
+    await client.query("BEGIN");
+    const found = await client.query("SELECT link_id FROM family_registration_verifications WHERE token_hash = $1", [tokenHash]);
+    link = found.rowCount ? await lockAvailableRegistrationLink(client, found.rows[0].link_id) : null;
+    if (!link) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: invalidRegistrationLink });
+    }
+    const verification = await client.query(
+      "SELECT email, display_name FROM family_registration_verifications WHERE token_hash = $1 AND link_id = $2 FOR UPDATE",
+      [tokenHash, link.id]
+    );
+    if (!verification.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: invalidRegistrationLink });
+    }
+    const created = await client.query(
+      `INSERT INTO users (email, display_name, family_id, password_hash, is_active)
+       VALUES ($1, $2, $3, $4, TRUE) ON CONFLICT (email) DO NOTHING RETURNING id`,
+      [verification.rows[0].email, verification.rows[0].display_name, link.family_id, passwordHash]
+    );
+    if (!created.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "An account with that email already exists. Sign in to join instead." });
+    }
+    user = created.rows[0];
+    await client.query("INSERT INTO family_memberships (user_id, family_id) VALUES ($1, $2)", [user.id, link.family_id]);
+    await client.query("UPDATE family_registration_links SET uses_count = uses_count + 1 WHERE id = $1", [link.id]);
+    await client.query("DELETE FROM family_registration_verifications WHERE token_hash = $1", [tokenHash]);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await audit(req, "family_registration_completed", { familyId: String(link.family_id), linkId: String(link.id) }, user.id);
+  res.json({ ok: true });
+}));
+
 app.get("/api/invitations/:token", asyncRoute(async (req, res) => {
   const tokenHash = crypto.createHash("sha256").update(req.params.token).digest("hex");
   const result = await pool.query(
@@ -914,6 +1098,15 @@ app.delete("/api/rooms/:roomId", requireUser, requireAdmin, asyncRoute(async (re
   res.json({ ok: true });
 }));
 
+function messageResponse(row) {
+  return {
+    id: String(row.id), body: row.body, imageUrl: row.image_url, ipAddress: row.ip_address,
+    createdAt: row.created_at, userId: row.guest_id ? `guest:${row.guest_id}` : String(row.user_id),
+    displayName: row.display_name, avatarUrl: row.avatar_url, isGuest: Boolean(row.guest_id),
+    readers: row.readers
+  };
+}
+
 app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) => {
   const beforeId = String(req.query.before ?? "");
   const search = String(req.query.q ?? "").trim();
@@ -928,9 +1121,15 @@ app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) 
   if (access.rowCount === 0) return res.status(404).json({ error: "Chatroom not found." });
   const result = await pool.query(
     `SELECT m.id, m.body, m.image_url, m.ip_address, m.created_at,
-            u.id AS user_id, u.display_name, u.avatar_url
+            m.user_id, m.guest_id, COALESCE(m.guest_name, u.display_name) AS display_name, u.avatar_url,
+            COALESCE((
+              SELECT json_agg(json_build_object('id', reader.id::text, 'displayName', reader.display_name)
+                              ORDER BY mr.read_at, reader.id)
+              FROM message_reads mr JOIN users reader ON reader.id = mr.user_id
+              WHERE mr.message_id = m.id
+            ), '[]'::json) AS readers
      FROM messages m
-     JOIN users u ON u.id = m.user_id
+     LEFT JOIN users u ON u.id = m.user_id
      JOIN rooms r ON r.id = m.room_id AND r.family_id = $2
        AND ($3 = FALSE OR r.name = 'Sala')
      WHERE m.room_id = $1 AND ($4 = '' OR m.id < $4::bigint)
@@ -940,16 +1139,104 @@ app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) 
   );
   const hasMore = result.rows.length > 30;
   const rows = result.rows.slice(0, 30).reverse();
-  res.json({ messages: rows.map((row) => ({
-    id: String(row.id),
-    body: row.body,
-    imageUrl: row.image_url,
-    ipAddress: row.ip_address,
-    createdAt: row.created_at,
-    userId: String(row.user_id),
-    displayName: row.display_name,
-    avatarUrl: row.avatar_url
-  })), nextCursor: hasMore ? String(rows[0].id) : null });
+  res.json({ messages: rows.map(messageResponse), nextCursor: hasMore ? String(rows[0].id) : null });
+}));
+
+app.get("/api/rooms/:roomId/pins", requireUser, asyncRoute(async (req, res) => {
+  const roomId = String(req.params.roomId);
+  const access = await pool.query(
+    "SELECT 1 FROM rooms WHERE id = $1 AND family_id = $2 AND ($3 = FALSE OR name = 'Sala')",
+    [roomId, req.currentUser.family_id, Boolean(req.session.familyCode)]
+  );
+  if (access.rowCount === 0) return res.status(404).json({ error: "Chatroom not found." });
+  const result = await pool.query(
+    `SELECT m.id, m.body, m.image_url, m.ip_address, m.created_at,
+            m.user_id, m.guest_id, COALESCE(m.guest_name, u.display_name) AS display_name, u.avatar_url,
+            p.pinned_at, pin_user.display_name AS pinned_by,
+            COALESCE((
+              SELECT json_agg(json_build_object('id', reader.id::text, 'displayName', reader.display_name)
+                              ORDER BY mr.read_at, reader.id)
+              FROM message_reads mr JOIN users reader ON reader.id = mr.user_id
+              WHERE mr.message_id = m.id
+            ), '[]'::json) AS readers
+     FROM message_pins p JOIN messages m ON m.id = p.message_id
+     JOIN rooms r ON r.id = m.room_id AND r.family_id = $2
+       AND ($3 = FALSE OR r.name = 'Sala')
+     LEFT JOIN users u ON u.id = m.user_id JOIN users pin_user ON pin_user.id = p.pinned_by
+     WHERE m.room_id = $1 ORDER BY p.pinned_at DESC, m.id DESC`,
+    [roomId, req.currentUser.family_id, Boolean(req.session.familyCode)]
+  );
+  res.json({ pins: result.rows.map((row) => ({
+    ...messageResponse(row), pinnedAt: row.pinned_at, pinnedBy: row.pinned_by
+  })) });
+}));
+
+async function changePin(req, res, pinned) {
+  if (req.session.familyCode) {
+    return res.status(403).json({ error: "Temporary sessions cannot change pinned messages." });
+  }
+  const { roomId, messageId } = req.params;
+  if (!/^\d+$/.test(roomId) || !/^\d+$/.test(messageId)) {
+    return res.status(400).json({ error: "Invalid room or message." });
+  }
+  const target = await pool.query(
+    `SELECT m.id FROM messages m JOIN rooms r ON r.id = m.room_id
+     WHERE m.id = $1 AND r.id = $2 AND r.family_id = $3`,
+    [messageId, roomId, req.currentUser.family_id]
+  );
+  if (target.rowCount === 0) return res.status(404).json({ error: "Message not found." });
+  const result = pinned
+    ? await pool.query(
+      `INSERT INTO message_pins (message_id, pinned_by)
+       VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING message_id`,
+      [messageId, req.currentUser.id]
+    )
+    : await pool.query("DELETE FROM message_pins WHERE message_id = $1 RETURNING message_id", [messageId]);
+  if (result.rowCount) {
+    await audit(req, pinned ? "message_pinned" : "message_unpinned", { roomId, messageId });
+    io.to(`room:${roomId}`).emit("pins:changed", { roomId });
+  }
+  res.json({ ok: true });
+}
+
+app.put("/api/rooms/:roomId/pins/:messageId", requireUser, asyncRoute((req, res) => changePin(req, res, true)));
+app.delete("/api/rooms/:roomId/pins/:messageId", requireUser, asyncRoute((req, res) => changePin(req, res, false)));
+
+app.post("/api/rooms/:roomId/reads", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) {
+    return res.status(403).json({ error: "Temporary sessions cannot record read receipts." });
+  }
+  const roomId = String(req.params.roomId);
+  const ids = req.body.messageIds;
+  if (!/^\d+$/.test(roomId) || !Array.isArray(ids) || ids.length === 0 || ids.length > 100 ||
+      ids.some((id) => typeof id !== "string" || !/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) ||
+      new Set(ids).size !== ids.length) {
+    return res.status(400).json({ error: "Provide up to 100 distinct valid message IDs." });
+  }
+  const access = await pool.query(
+    "SELECT 1 FROM rooms WHERE id = $1 AND family_id = $2",
+    [roomId, req.currentUser.family_id]
+  );
+  if (access.rowCount === 0) return res.status(404).json({ error: "Chatroom not found." });
+  const messages = await pool.query(
+    "SELECT id FROM messages WHERE room_id = $1 AND id = ANY($2::bigint[])",
+    [roomId, ids]
+  );
+  if (messages.rowCount !== ids.length) return res.status(404).json({ error: "Message not found in this room." });
+  const result = await pool.query(
+    `INSERT INTO message_reads (message_id, user_id)
+     SELECT m.id, $3 FROM messages m JOIN rooms r ON r.id = m.room_id
+     WHERE m.room_id = $1 AND m.id = ANY($2::bigint[]) AND r.family_id = $4 AND m.user_id IS DISTINCT FROM $3
+     ON CONFLICT DO NOTHING RETURNING message_id`,
+    [roomId, ids, req.currentUser.id, req.currentUser.family_id]
+  );
+  const messageIds = result.rows.map((row) => String(row.message_id));
+  if (messageIds.length) {
+    io.to(`room:${roomId}`).emit("message:read", {
+      roomId, messageIds, reader: { id: String(req.currentUser.id), displayName: req.currentUser.display_name }
+    });
+  }
+  res.json({ ok: true });
 }));
 
 app.get("/api/admin/audit-logs", requireUser, requireAdmin, asyncRoute(async (req, res) => {
@@ -996,19 +1283,17 @@ app.use((error, req, res, _next) => {
 const io = new Server(server);
 io.engine.use(sessionMiddleware);
 io.use((socket, next) => {
-  if (!socket.request.session?.userId) return next(new Error("Authentication required"));
-  if (
-    socket.request.session.familyCode &&
-    new Date(socket.request.session.familyCodeExpiresAt).getTime() <= Date.now()
-  ) return next(new Error("Temporary session expired"));
-  next();
+  if (!socket.request.session?.userId && !socket.request.session?.guestId) return next(new Error("Authentication required"));
+  sessionUser(socket.request.session).then((user) => {
+    if (!user?.is_active) return next(new Error("Session expired or invalid"));
+    next();
+  }).catch((error) => {
+    console.error("Unable to authenticate socket:", error);
+    next(new Error("Unable to authenticate"));
+  });
 });
 
 async function socketUser(socket) {
-  if (
-    socket.request.session?.familyCode &&
-    new Date(socket.request.session.familyCodeExpiresAt).getTime() <= Date.now()
-  ) return null;
   await new Promise((resolve, reject) => {
     socket.request.session.reload((error) => error ? reject(error) : resolve());
   });
@@ -1036,6 +1321,11 @@ function containsHyperlink(value) {
 }
 
 io.on("connection", (socket) => {
+  if (socket.request.session.familyCode) {
+    const remaining = new Date(socket.request.session.familyCodeExpiresAt).getTime() - Date.now();
+    const expiration = setTimeout(() => socket.disconnect(true), Math.max(0, remaining));
+    socket.once("disconnect", () => clearTimeout(expiration));
+  }
   socket.on("room:join", async (roomId) => {
     try {
       const normalizedId = String(roomId ?? "");
@@ -1092,26 +1382,29 @@ io.on("connection", (socket) => {
       }
       const result = await pool.query(
         `WITH inserted AS (
-           INSERT INTO messages (room_id, user_id, body, image_url, ip_address)
-           SELECT r.id, $2, $3, $7, $4 FROM rooms r
+           INSERT INTO messages (room_id, user_id, body, image_url, ip_address, guest_name, guest_id)
+           SELECT r.id, $2, $3, $7, $4, $8, $9 FROM rooms r
            WHERE r.id = $1 AND r.family_id = $5 AND ($6 = FALSE OR r.name = 'Sala')
-           RETURNING id, body, image_url, ip_address, created_at, user_id
+           RETURNING id, body, image_url, ip_address, created_at, user_id, guest_name, guest_id
          ), audited AS (
            INSERT INTO audit_logs (user_id, family_id, action, ip_address, details)
-           SELECT user_id, $5, 'message_sent', $4, jsonb_build_object('roomId', $1::text, 'messageId', id::text)
+           SELECT user_id, $5, 'message_sent', $4,
+                  jsonb_build_object('roomId', $1::text, 'messageId', id::text, 'guestName', guest_name)
            FROM inserted
          )
-         SELECT i.*, u.display_name, u.avatar_url FROM inserted i JOIN users u ON u.id = i.user_id`,
+         SELECT i.*, COALESCE(i.guest_name, u.display_name) AS display_name, u.avatar_url
+         FROM inserted i LEFT JOIN users u ON u.id = i.user_id`,
         [normalizedId, user.id, normalizedBody, socketIp(socket), user.family_id,
-          Boolean(socket.request.session.familyCode), storedImageUrl]
+          Boolean(socket.request.session.familyCode), storedImageUrl,
+          user.guest_id ? user.display_name : null, user.guest_id ?? null]
       );
       if (result.rowCount === 0) return callback({ error: "Chatroom no longer exists." });
       const row = result.rows[0];
       const message = {
         id: String(row.id), body: row.body, imageUrl: row.image_url,
         ipAddress: row.ip_address, createdAt: row.created_at,
-        userId: String(row.user_id), displayName: row.display_name,
-        avatarUrl: row.avatar_url, roomId: normalizedId
+        userId: row.guest_id ? `guest:${row.guest_id}` : String(row.user_id), displayName: row.display_name,
+        avatarUrl: row.avatar_url, isGuest: Boolean(row.guest_id), roomId: normalizedId
       };
       io.to(`room:${normalizedId}`).emit("message:new", message);
       callback({ ok: true });
@@ -1134,53 +1427,101 @@ async function sendPendingFamilyDigests() {
        LEFT JOIN family_digest_state d ON d.family_id = f.id`
     );
     for (const family of families.rows) {
-      const messages = await pool.query(
-        `SELECT m.id, m.body, m.created_at, r.id AS room_id, r.name AS room_name,
-                u.display_name
-         FROM messages m
-         JOIN rooms r ON r.id = m.room_id
-         JOIN users u ON u.id = m.user_id
-         WHERE r.family_id = $1 AND m.id > $2
-         ORDER BY m.id`,
-        [family.id, family.last_message_id]
-      );
-      if (messages.rowCount === 0) continue;
+      let batch = await pool.query("SELECT start_message_id, last_message_id FROM family_digest_batches WHERE family_id = $1", [family.id]);
+      if (batch.rowCount === 0) {
+        const messages = await pool.query(
+          `SELECT MAX(m.id) AS last_message_id
+           FROM messages m JOIN rooms r ON r.id = m.room_id
+           WHERE r.family_id = $1 AND m.id > $2`,
+          [family.id, family.last_message_id]
+        );
+        if (messages.rows[0].last_message_id === null) continue;
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          const created = await client.query(
+            `INSERT INTO family_digest_batches (family_id, start_message_id, last_message_id)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING family_id`,
+            [family.id, family.last_message_id, messages.rows[0].last_message_id]
+          );
+          if (created.rowCount) {
+            await client.query(
+              `INSERT INTO family_digest_recipients (family_id, user_id)
+               SELECT $1, u.id FROM users u JOIN family_memberships m ON m.user_id = u.id
+               WHERE m.family_id = $1 AND u.is_active`,
+              [family.id]
+            );
+          }
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK");
+          throw error;
+        } finally {
+          client.release();
+        }
+        batch = await pool.query("SELECT start_message_id, last_message_id FROM family_digest_batches WHERE family_id = $1", [family.id]);
+      }
       const recipients = await pool.query(
-        `SELECT u.email, u.display_name FROM users u JOIN family_memberships m ON m.user_id = u.id
-         WHERE m.family_id = $1 AND u.is_active ORDER BY u.id`,
+        `SELECT u.id, u.email FROM family_digest_recipients d
+         JOIN users u ON u.id = d.user_id
+         JOIN family_memberships m ON m.user_id = u.id AND m.family_id = d.family_id
+         WHERE d.family_id = $1 AND d.delivered_at IS NULL AND u.is_active ORDER BY u.id`,
         [family.id]
       );
-      const rooms = [];
-      for (const message of messages.rows) {
-        let room = rooms.find((candidate) => candidate.id === String(message.room_id));
-        if (!room) {
-          room = {
-            id: String(message.room_id), name: message.room_name, messages: []
-          };
-          rooms.push(room);
+      const messages = await pool.query(
+        `SELECT m.body, r.id AS room_id, r.name AS room_name,
+                COALESCE(m.guest_name, u.display_name) AS display_name, (m.guest_id IS NOT NULL) AS is_guest
+         FROM messages m JOIN rooms r ON r.id = m.room_id LEFT JOIN users u ON u.id = m.user_id
+         WHERE r.family_id = $1 AND m.id > $2 AND m.id <= $3 ORDER BY m.id`,
+        [family.id, batch.rows[0].start_message_id, batch.rows[0].last_message_id]
+      );
+      if (recipients.rowCount && messages.rowCount) {
+        const rooms = [];
+        for (const message of messages.rows) {
+          let room = rooms.find((candidate) => candidate.id === String(message.room_id));
+          if (!room) {
+            room = { id: String(message.room_id), name: message.room_name, messages: [] };
+            rooms.push(room);
+          }
+          room.messages.push({ body: message.body, displayName: message.display_name, isGuest: message.is_guest });
         }
-        room.messages.push({
-          body: message.body, displayName: message.display_name
-        });
+        try {
+          const result = await sendFamilyDigest(recipients.rows.map((row) => row.email), family.name, rooms);
+          const accepted = new Set(result.accepted.map((address) => String(address).toLowerCase()));
+          const deliveredIds = recipients.rows.filter((row) => accepted.has(row.email.toLowerCase())).map((row) => row.id);
+          if (deliveredIds.length) {
+            await pool.query(
+              `UPDATE family_digest_recipients SET delivered_at = NOW()
+               WHERE family_id = $1 AND user_id = ANY($2::bigint[])`,
+              [family.id, deliveredIds]
+            );
+          }
+          if (deliveredIds.length !== recipients.rowCount) {
+            console.error(`Family digest ${family.id}: ${recipients.rowCount - deliveredIds.length} recipient(s) were not accepted; retrying.`);
+            continue;
+          }
+        } catch (error) {
+          console.error(`Family digest ${family.id} email failed:`, error);
+          continue;
+        }
       }
-      const deliveries = await Promise.allSettled(
-        recipients.rows.map((recipient) =>
-          sendFamilyDigest(recipient.email, recipient.display_name, family.name, rooms)
-        )
-      );
-      const failures = deliveries.filter((delivery) => delivery.status === "rejected");
-      if (failures.length > 0) {
-        for (const failure of failures) console.error("Family digest email failed:", failure.reason);
-        continue;
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          `INSERT INTO family_digest_state (family_id, last_message_id) VALUES ($1, $2)
+           ON CONFLICT (family_id) DO UPDATE
+           SET last_message_id = EXCLUDED.last_message_id, updated_at = NOW()`,
+          [family.id, batch.rows[0].last_message_id]
+        );
+        await client.query("DELETE FROM family_digest_batches WHERE family_id = $1", [family.id]);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
       }
-      const lastMessageId = messages.rows[messages.rows.length - 1].id;
-      await pool.query(
-        `INSERT INTO family_digest_state (family_id, last_message_id)
-         VALUES ($1, $2)
-         ON CONFLICT (family_id) DO UPDATE
-         SET last_message_id = EXCLUDED.last_message_id, updated_at = NOW()`,
-        [family.id, lastMessageId]
-      );
     }
   } catch (error) {
     console.error("Unable to send pending family chat digests:", error);

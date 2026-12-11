@@ -1,16 +1,19 @@
 const $ = (selector) => document.querySelector(selector);
 const state = {
   user: null, rooms: [], families: [], roomId: null, socket: null,
-  inviteToken: null, resetToken: null, forgotMode: false, familyCodeMode: false,
-  familyIdentities: [], messageCursor: null, loadingOlder: false,
-  searchGeneration: 0, searchTerm: "", searchCursor: null
+  inviteToken: null, resetToken: null, verifyToken: null, registrationToken: null,
+  forgotMode: false, familyCodeMode: false,
+  messageCursor: null, loadingOlder: false,
+  searchGeneration: 0, searchTerm: "", searchCursor: null,
+  pins: new Set(), pinsLoaded: false, pinsGeneration: 0
 };
 
 function showView(name) {
-  for (const id of ["auth-view", "chat-view", "admin-view"]) {
+  for (const id of ["auth-view", "join-view", "chat-view", "admin-view"]) {
     $(`#${id}`).classList.toggle("hidden", id !== name);
   }
-  $("#logout").classList.toggle("hidden", name === "auth-view");
+  $("#logout").classList.toggle("hidden", name === "auth-view" || name === "join-view");
+  if (name === "chat-view") refreshReadObservers();
 }
 
 async function request(url, options = {}) {
@@ -74,6 +77,9 @@ function renderRichText(element, value) {
 function createMessageElement(message) {
   const article = document.createElement("article");
   article.className = `message${message.userId === state.user.id ? " mine" : ""}`;
+  article.dataset.messageId = message.id;
+  article.dataset.authorId = message.userId;
+  article.readers = message.readers ?? [];
   const meta = document.createElement("div");
   meta.className = "message-meta";
   const authorGroup = document.createElement("div");
@@ -88,6 +94,12 @@ function createMessageElement(message) {
   const author = document.createElement("strong");
   author.textContent = message.displayName;
   authorGroup.append(author);
+  if (message.isGuest) {
+    const badge = document.createElement("span");
+    badge.className = "guest-badge";
+    badge.textContent = "Unregistered";
+    authorGroup.append(badge);
+  }
   const details = document.createElement("div");
   details.className = "message-details";
   const time = document.createElement("span");
@@ -126,13 +138,205 @@ function createMessageElement(message) {
     image.loading = "lazy";
     article.append(image);
   }
+  const receipts = document.createElement("small");
+  receipts.className = "read-receipts";
+  article.append(receipts);
+  updateReadReceipts(article);
+  if (!state.user.isFamilyCode) {
+    const pin = document.createElement("button");
+    pin.type = "button";
+    pin.className = "secondary pin-button";
+    pin.addEventListener("click", async () => {
+      const roomId = state.roomId;
+      pin.disabled = true;
+      try {
+        await request(`/api/rooms/${roomId}/pins/${message.id}`, {
+          method: state.pins.has(message.id) ? "DELETE" : "PUT"
+        });
+        if (state.roomId === roomId) await loadPins();
+      } catch (error) {
+        window.alert(error.message);
+      } finally {
+        if (state.roomId === roomId) updatePinButton(article);
+      }
+    });
+    article.append(pin);
+    updatePinButton(article);
+  }
   return article;
 }
+
+function updatePinButton(article) {
+  const button = article.querySelector(".pin-button");
+  if (!button) return;
+  const pinned = state.pins.has(article.dataset.messageId);
+  button.textContent = pinned ? "Unpin" : "Pin";
+  button.setAttribute("aria-label", pinned ? "Unpin message" : "Pin message");
+  button.disabled = !state.pinsLoaded;
+}
+
+function resetPins() {
+  state.pinsGeneration += 1;
+  state.pins.clear();
+  state.pinsLoaded = false;
+  const panel = $("#pins-panel");
+  panel.classList.add("hidden");
+  panel.open = false;
+  for (const article of $("#pinned-messages").children) readObserver.unobserve(article);
+  $("#pinned-messages").replaceChildren();
+  $("#pins-status").textContent = "";
+  $("#retry-pins").classList.add("hidden");
+  $("#pins-summary").textContent = "Pinned messages";
+}
+
+async function loadPins() {
+  const roomId = state.roomId;
+  const generation = ++state.pinsGeneration;
+  try {
+    const data = await request(`/api/rooms/${roomId}/pins`);
+    if (roomId !== state.roomId || generation !== state.pinsGeneration) return;
+    state.pins = new Set(data.pins.map((message) => message.id));
+    state.pinsLoaded = true;
+    $("#retry-pins").classList.add("hidden");
+    const list = $("#pinned-messages");
+    for (const article of list.children) readObserver.unobserve(article);
+    list.replaceChildren();
+    for (const message of data.pins) {
+      const article = createMessageElement(message);
+      const label = document.createElement("small");
+      label.className = "read-receipts";
+      label.textContent = `Pinned by ${message.pinnedBy}`;
+      article.prepend(label);
+      list.append(article);
+      if (!state.user.isFamilyCode) readObserver.observe(article);
+    }
+    $("#pins-summary").textContent = `Pinned messages (${data.pins.length})`;
+    $("#pins-status").textContent = data.pins.length ? "" : "No pinned messages.";
+    for (const article of document.querySelectorAll("#messages .message, #search-messages .message")) {
+      updatePinButton(article);
+    }
+  } catch (error) {
+    if (roomId === state.roomId && generation === state.pinsGeneration) {
+      state.pinsLoaded = false;
+      for (const article of document.querySelectorAll("#messages .message, #search-messages .message, #pinned-messages .message")) {
+        updatePinButton(article);
+      }
+      $("#pins-status").textContent = `Unable to load pinned messages: ${error.message}`;
+      $("#retry-pins").classList.remove("hidden");
+      $("#pins-panel").open = true;
+    }
+  }
+}
+
+$("#retry-pins").addEventListener("click", () => loadPins());
+
+function updateReadReceipts(article) {
+  const receipts = article.querySelector(".read-receipts");
+  receipts.textContent = article.readers.length
+    ? `Read by ${article.readers.map((reader) => reader.displayName).join(", ")}`
+    : "";
+  if (article.readers.some((reader) => reader.id === state.user?.id)) {
+    readObserver.unobserve(article);
+  }
+}
+
+const pendingReads = new Set();
+let readGeneration = 0;
+let readTimer = null;
+let readsInFlight = false;
+let readsFailed = false;
+const readObserver = new IntersectionObserver((entries) => {
+  if (document.visibilityState !== "visible" || !document.hasFocus() ||
+      $("#chat-view").classList.contains("hidden") || state.user?.isFamilyCode) return;
+  for (const entry of entries) {
+    const article = entry.target;
+    if (entry.isIntersecting && entry.intersectionRect.width > 0 && entry.intersectionRect.height > 0 &&
+        article.dataset.authorId !== state.user.id &&
+        !article.readers.some((reader) => reader.id === state.user.id)) {
+      pendingReads.add(article.dataset.messageId);
+    }
+  }
+  scheduleReads();
+});
+
+function refreshReadObservers() {
+  if (!state.user || state.user.isFamilyCode) return;
+  for (const article of document.querySelectorAll("#messages .message, #search-messages .message, #pinned-messages .message")) {
+    readObserver.unobserve(article);
+    readObserver.observe(article);
+  }
+}
+
+function resetReads() {
+  readGeneration += 1;
+  readObserver.disconnect();
+  pendingReads.clear();
+  clearTimeout(readTimer);
+  readTimer = null;
+  readsInFlight = false;
+  readsFailed = false;
+  $("#read-error").classList.add("hidden");
+}
+
+function scheduleReads() {
+  if (!pendingReads.size || readsInFlight || readsFailed || readTimer) return;
+  readTimer = setTimeout(flushReads, 150);
+}
+
+function applyReadReceipt(messageIds, reader) {
+  const ids = new Set(messageIds);
+  for (const article of document.querySelectorAll("#messages .message, #search-messages .message, #pinned-messages .message")) {
+    if (ids.has(article.dataset.messageId) && !article.readers.some((item) => item.id === reader.id)) {
+      article.readers.push(reader);
+      updateReadReceipts(article);
+    }
+  }
+}
+
+async function flushReads() {
+  readTimer = null;
+  if (!pendingReads.size || readsInFlight || !state.roomId) return;
+  const generation = readGeneration;
+  const roomId = state.roomId;
+  const reader = { id: state.user.id, displayName: state.user.displayName };
+  const ids = [...pendingReads].slice(0, 100);
+  for (const id of ids) pendingReads.delete(id);
+  readsInFlight = true;
+  try {
+    await request(`/api/rooms/${roomId}/reads`, {
+      method: "POST", body: JSON.stringify({ messageIds: ids })
+    });
+    if (generation === readGeneration) applyReadReceipt(ids, reader);
+  } catch (error) {
+    console.error("Unable to save read receipts:", error);
+    if (generation === readGeneration) {
+      for (const id of ids) pendingReads.add(id);
+      readsFailed = true;
+      $("#read-error").classList.remove("hidden");
+    }
+  } finally {
+    if (generation === readGeneration) {
+      readsInFlight = false;
+      scheduleReads();
+    }
+  }
+}
+
+$("#retry-reads").addEventListener("click", () => {
+  readsFailed = false;
+  $("#read-error").classList.add("hidden");
+  scheduleReads();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshReadObservers();
+});
+window.addEventListener("focus", refreshReadObservers);
 
 function renderMessage(message, { prepend = false } = {}) {
   const article = createMessageElement(message);
   if (prepend) $("#messages").prepend(article);
   else $("#messages").append(article);
+  if (!state.user.isFamilyCode) readObserver.observe(article);
   if (!prepend) $("#messages").scrollTop = $("#messages").scrollHeight;
 }
 
@@ -159,6 +363,8 @@ function renderRooms() {
         try {
           await request(`/api/rooms/${room.id}`, { method: "DELETE" });
           if (state.roomId === room.id) {
+            resetReads();
+            resetPins();
             resetRoomSearch();
             state.roomId = null;
             $("#messages").replaceChildren();
@@ -186,8 +392,12 @@ async function loadRooms() {
 }
 
 async function joinRoom(room) {
+  resetReads();
+  resetPins();
   resetRoomSearch();
   state.roomId = room.id;
+  $("#pins-panel").classList.remove("hidden");
+  $("#pins-status").textContent = "Loading pinned messages...";
   renderRooms();
   $("#room-title").textContent = room.name;
   $("#room-note").textContent = `Created by ${room.createdBy ?? "a member"}`;
@@ -196,6 +406,8 @@ async function joinRoom(room) {
   const data = await request(`/api/rooms/${room.id}/messages`);
   if (state.roomId !== room.id) return;
   data.messages.forEach(renderMessage);
+  await loadPins();
+  if (state.roomId !== room.id) return;
   state.messageCursor = data.nextCursor;
   $("#load-older-messages").classList.toggle("hidden", !state.messageCursor);
   $("#room-note").textContent = room.name === "Sala"
@@ -220,6 +432,7 @@ function resetRoomSearch() {
   $("#search-input").disabled = true;
   $("#search-form button").disabled = true;
   $("#search-results").classList.add("hidden");
+  for (const article of $("#search-messages").children) readObserver.unobserve(article);
   $("#search-messages").replaceChildren();
   $("#more-search").classList.add("hidden");
   $("#more-search").disabled = false;
@@ -237,8 +450,15 @@ async function loadSearchResults({ append = false } = {}) {
     const data = await request(`/api/rooms/${roomId}/messages?${params}`);
     if (generation !== state.searchGeneration || roomId !== state.roomId) return;
     const results = $("#search-messages");
-    if (!append) results.replaceChildren();
-    for (const message of [...data.messages].reverse()) results.append(createMessageElement(message));
+    if (!append) {
+      for (const article of results.children) readObserver.unobserve(article);
+      results.replaceChildren();
+    }
+    for (const message of [...data.messages].reverse()) {
+      const article = createMessageElement(message);
+      results.append(article);
+      if (!state.user.isFamilyCode) readObserver.observe(article);
+    }
     state.searchCursor = data.nextCursor;
     more.classList.toggle("hidden", !state.searchCursor);
     $("#search-status").textContent = results.children.length
@@ -264,6 +484,7 @@ $("#search-form").addEventListener("submit", async (event) => {
   state.searchGeneration += 1;
   state.searchTerm = term;
   state.searchCursor = null;
+  for (const article of $("#search-messages").children) readObserver.unobserve(article);
   $("#search-messages").replaceChildren();
   $("#search-status").textContent = "Searching...";
   $("#search-results").classList.remove("hidden");
@@ -286,10 +507,12 @@ $("#load-older-messages").addEventListener("click", async () => {
   const button = $("#load-older-messages");
   button.disabled = true;
   const oldHeight = $("#messages").scrollHeight;
+  const roomId = state.roomId;
   try {
     const data = await request(
-      `/api/rooms/${state.roomId}/messages?before=${encodeURIComponent(state.messageCursor)}`
+      `/api/rooms/${roomId}/messages?before=${encodeURIComponent(state.messageCursor)}`
     );
+    if (roomId !== state.roomId) return;
     for (const message of [...data.messages].reverse()) {
       renderMessage(message, { prepend: true });
     }
@@ -307,6 +530,7 @@ $("#load-older-messages").addEventListener("click", async () => {
 function connectSocket() {
   state.socket = io();
   state.socket.on("message:new", (message) => {
+    if (message.roomId !== state.roomId) return;
     renderMessage(message);
     const room = state.rooms.find((candidate) => candidate.id === message.roomId);
     if (room) {
@@ -319,6 +543,12 @@ function connectSocket() {
       renderRooms();
     }
   });
+  state.socket.on("message:read", ({ roomId, messageIds, reader }) => {
+    if (roomId === state.roomId) applyReadReceipt(messageIds, reader);
+  });
+  state.socket.on("pins:changed", ({ roomId }) => {
+    if (roomId === state.roomId) loadPins();
+  });
   state.socket.on("connect_error", () => {
     $("#status").textContent = "Realtime connection unavailable";
   });
@@ -327,6 +557,8 @@ function connectSocket() {
     if (state.roomId) state.socket.emit("room:join", state.roomId);
   });
   state.socket.on("room:deleted", async () => {
+    resetReads();
+    resetPins();
     resetRoomSearch();
     state.roomId = null;
     await loadRooms();
@@ -338,8 +570,13 @@ function connectSocket() {
 
 async function enterApp(user) {
   state.socket?.disconnect();
+  resetReads();
+  resetPins();
   resetRoomSearch();
   state.user = user;
+  $("#registration-url").value = "";
+  $("#registration-url-label").classList.add("hidden");
+  $("#registration-link-message").textContent = "";
   state.roomId = null;
   state.rooms = [];
   $("#messages").replaceChildren();
@@ -352,6 +589,7 @@ async function enterApp(user) {
   showView("chat-view");
   $("#admin-button").classList.toggle("hidden", !user.isAdmin || user.isFamilyCode);
   $("#room-form").classList.toggle("hidden", Boolean(user.isFamilyCode));
+  $("#profile-form").classList.toggle("hidden", Boolean(user.isFamilyCode));
   $("#status").textContent = `${user.displayName} · ${user.familyName ?? "No family"}${user.isFamilyCode ? " · Temporary access" : ""}`;
   $("#profile-avatar").classList.toggle("hidden", !user.avatarUrl);
   if (user.avatarUrl) $("#profile-avatar").src = user.avatarUrl;
@@ -398,8 +636,30 @@ $("#family-switch").addEventListener("change", async (event) => {
 async function checkInvitation() {
   const params = new URLSearchParams(location.search);
   const resetToken = params.get("reset");
+  const verifyToken = params.get("verify");
   const token = params.get("invite");
-  if (!token && !resetToken) return false;
+  if (!token && !resetToken && !verifyToken) return false;
+  if (verifyToken) {
+    try {
+      const registration = await request(`/api/family-registration-verifications/${encodeURIComponent(verifyToken)}`);
+      state.verifyToken = verifyToken;
+      $("#auth-title").textContent = "Verify email and register";
+      $("#auth-subtitle").textContent = `Join ${registration.familyName} as ${registration.displayName} (${registration.email}).`;
+      $("#email").parentElement.classList.add("hidden");
+      $("#email").required = false;
+      $("#password").autocomplete = "new-password";
+      $("#password").minLength = 12;
+      $("#password").maxLength = 128;
+      $("#password-label").firstChild.textContent = "New password (12+ characters) ";
+      $("#auth-submit").textContent = "Verify and register";
+      $("#forgot-password").classList.add("hidden");
+      $("#family-code-login").classList.add("hidden");
+      $("#back-to-login").classList.remove("hidden");
+    } catch (error) {
+      $("#auth-error").textContent = error.message;
+    }
+    return true;
+  }
   if (resetToken) {
     try {
       const reset = await request(`/api/password-resets/${encodeURIComponent(resetToken)}`);
@@ -458,38 +718,12 @@ $("#auth-form").addEventListener("submit", async (event) => {
       return;
     }
     if (state.familyCodeMode) {
-      if (state.familyIdentities.length === 0) {
-        const data = await request("/api/family-code/identities", {
-          method: "POST",
-          body: JSON.stringify({
-            familyName: $("#family-code-family").value,
-            code: $("#family-code").value
-          })
-        });
-        state.familyIdentities = data.identities;
-        if (state.familyIdentities.length === 0) {
-          throw new Error("This family has no active members.");
-        }
-        const select = $("#family-identity");
-        select.replaceChildren();
-        for (const identity of state.familyIdentities) {
-          const option = document.createElement("option");
-          option.value = identity.id;
-          option.textContent = identity.displayName;
-          select.append(option);
-        }
-        $("#family-identity-label").classList.remove("hidden");
-        $("#family-identity").required = true;
-        $("#auth-subtitle").textContent = `Choose an identity from ${data.family.name}.`;
-        $("#auth-submit").textContent = "Enter temporarily";
-        return;
-      }
       const data = await request("/api/family-code/login", {
         method: "POST",
         body: JSON.stringify({
           familyName: $("#family-code-family").value,
           code: $("#family-code").value,
-          identityId: $("#family-identity").value
+          guestName: $("#guest-name").value
         })
       });
       await enterApp(data.user);
@@ -504,6 +738,17 @@ $("#auth-form").addEventListener("submit", async (event) => {
       $("#auth-error").classList.remove("error");
       $("#auth-error").classList.add("notice");
       $("#auth-error").textContent = "Password reset successfully. Sign in with your new password.";
+      return;
+    }
+    if (state.verifyToken) {
+      await request(`/api/family-registration-verifications/${encodeURIComponent(state.verifyToken)}`, {
+        method: "POST", body: JSON.stringify({ password: $("#password").value })
+      });
+      history.replaceState(null, "", "/");
+      resetLoginForm();
+      $("#auth-error").classList.remove("error");
+      $("#auth-error").classList.add("notice");
+      $("#auth-error").textContent = "Email verified. You can now sign in.";
       return;
     }
     if (state.inviteToken) {
@@ -529,9 +774,9 @@ $("#auth-form").addEventListener("submit", async (event) => {
 function resetLoginForm() {
   state.resetToken = null;
   state.inviteToken = null;
+  state.verifyToken = null;
   state.forgotMode = false;
   state.familyCodeMode = false;
-  state.familyIdentities = [];
   $("#auth-title").textContent = "Welcome back";
   $("#auth-subtitle").textContent = "Sign in to join the conversation.";
   $("#email").parentElement.classList.remove("hidden");
@@ -549,8 +794,9 @@ function resetLoginForm() {
   $("#family-code-family").value = "";
   $("#family-code").required = false;
   $("#family-code").value = "";
-  $("#family-identity-label").classList.add("hidden");
-  $("#family-identity").required = false;
+  $("#guest-name-label").classList.add("hidden");
+  $("#guest-name").required = false;
+  $("#guest-name").value = "";
   $("#password-label").firstChild.textContent = "Password ";
   $("#auth-submit").textContent = "Sign in";
   $("#forgot-password").classList.remove("hidden");
@@ -577,7 +823,7 @@ $("#forgot-password").addEventListener("click", () => {
 $("#family-code-login").addEventListener("click", async () => {
   state.familyCodeMode = true;
   $("#auth-title").textContent = "Family sign-in";
-  $("#auth-subtitle").textContent = "Use the family code for temporary access to Sala.";
+  $("#auth-subtitle").textContent = "Use the family code and a temporary name to access Sala. Your messages will be marked unregistered.";
   $("#email").parentElement.classList.add("hidden");
   $("#email").required = false;
   $("#password").parentElement.classList.add("hidden");
@@ -586,7 +832,9 @@ $("#family-code-login").addEventListener("click", async () => {
   $("#family-code-family").required = true;
   $("#family-code-label").classList.remove("hidden");
   $("#family-code").required = true;
-  $("#auth-submit").textContent = "Find identities";
+  $("#guest-name-label").classList.remove("hidden");
+  $("#guest-name").required = true;
+  $("#auth-submit").textContent = "Enter temporarily";
   $("#forgot-password").classList.add("hidden");
   $("#family-code-login").classList.add("hidden");
   $("#back-to-login").classList.remove("hidden");
@@ -598,11 +846,108 @@ $("#back-to-login").addEventListener("click", () => {
   resetLoginForm();
 });
 
+function showJoinAccount(user) {
+  $("#join-current").classList.toggle("hidden", !user);
+  $("#join-options").classList.toggle("hidden", Boolean(user));
+  if (user) {
+    $("#join-current-user").textContent = user.isFamilyCode
+      ? "Temporary sessions cannot join a family. Sign in with a registered account or create one."
+      : `Signed in as ${user.displayName} (${user.email}).`;
+    $("#join-current-button").classList.toggle("hidden", Boolean(user.isFamilyCode));
+  }
+}
+
+async function checkRegistrationLink() {
+  const token = new URLSearchParams(location.search).get("join");
+  if (!token) return false;
+  try {
+    const link = await request(`/api/family-registration/${encodeURIComponent(token)}`);
+    const session = await request("/api/session");
+    state.registrationToken = token;
+    $("#join-description").textContent = `Join ${link.familyName}. This link expires ${formatTime(link.expiresAt)} and may reach its usage limit sooner.`;
+    showJoinAccount(session.user);
+    showView("join-view");
+  } catch (error) {
+    $("#auth-error").textContent = error.message;
+    showView("auth-view");
+  }
+  return true;
+}
+
+async function joinFamily() {
+  const joined = await request(`/api/family-registration/${encodeURIComponent(state.registrationToken)}/join`, { method: "POST" });
+  const session = await request("/api/session/family", {
+    method: "POST", body: JSON.stringify({ familyId: joined.familyId })
+  });
+  history.replaceState(null, "", "/");
+  state.registrationToken = null;
+  await enterApp(session.user);
+}
+
+$("#join-current-button").addEventListener("click", async (event) => {
+  event.target.disabled = true;
+  try {
+    await joinFamily();
+  } catch (error) {
+    $("#join-message").textContent = error.message;
+  } finally {
+    event.target.disabled = false;
+  }
+});
+
+$("#join-signout").addEventListener("click", async () => {
+  try {
+    await request("/api/logout", { method: "POST" });
+    showJoinAccount(null);
+    $("#join-message").textContent = "";
+  } catch (error) {
+    $("#join-message").textContent = error.message;
+  }
+});
+
+$("#join-signin-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  button.disabled = true;
+  try {
+    const session = await request("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ email: $("#join-signin-email").value, password: $("#join-signin-password").value })
+    });
+    $("#join-signin-password").value = "";
+    showJoinAccount(session.user);
+    await joinFamily();
+  } catch (error) {
+    $("#join-message").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("#join-register-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  button.disabled = true;
+  try {
+    const result = await request(`/api/family-registration/${encodeURIComponent(state.registrationToken)}/verify-email`, {
+      method: "POST",
+      body: JSON.stringify({ displayName: $("#join-name").value, email: $("#join-email").value })
+    });
+    $("#join-message").textContent = result.message;
+  } catch (error) {
+    $("#join-message").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 $("#logout").addEventListener("click", async () => {
   await request("/api/logout", { method: "POST" });
   state.socket?.disconnect();
   state.user = null;
   state.roomId = null;
+  resetReads();
+  resetPins();
   resetRoomSearch();
   $("#header-family").textContent = "";
   $("#status").textContent = "Private family chat";
@@ -714,15 +1059,22 @@ async function loadAdmin() {
     families.append(item);
   }
   const inviteFamily = $("#invite-family");
+  const registrationFamily = $("#registration-family");
   inviteFamily.replaceChildren();
+  registrationFamily.replaceChildren();
   for (const family of familyData.families) {
     const option = document.createElement("option");
     option.value = family.id;
     option.textContent = family.name;
     if (family.id === state.user.familyId) option.selected = true;
     inviteFamily.append(option);
+    registrationFamily.append(option.cloneNode(true));
   }
   inviteFamily.disabled = !state.user.isSuperAdmin && familyData.families.length === 1;
+  registrationFamily.disabled = inviteFamily.disabled;
+  if ([...registrationFamily.options].some((option) => option.value === state.user.familyId)) {
+    registrationFamily.value = state.user.familyId;
+  }
 
   const users = $("#users");
   users.replaceChildren();
@@ -909,6 +1261,30 @@ $("#invite-form").addEventListener("submit", async (event) => {
   }
 });
 
+$("#registration-link-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  button.disabled = true;
+  $("#registration-link-message").textContent = "";
+  $("#registration-url-label").classList.add("hidden");
+  try {
+    const result = await request("/api/admin/registration-links", {
+      method: "POST",
+      body: JSON.stringify({
+        familyId: $("#registration-family").value,
+        maxUses: Number($("#registration-limit").value)
+      })
+    });
+    $("#registration-url").value = result.url;
+    $("#registration-url-label").classList.remove("hidden");
+    $("#registration-link-message").textContent = `Expires ${formatTime(result.expiresAt)}. Anyone with the link may join until the limit is reached.`;
+  } catch (error) {
+    $("#registration-link-message").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 (async () => {
   try {
     const data = await request("/api/version");
@@ -917,7 +1293,7 @@ $("#invite-form").addEventListener("submit", async (event) => {
     console.error("Unable to load build version:", error);
     $("#build-version").textContent = "Version unavailable";
   }
-  if (await checkInvitation()) return;
+  if (await checkRegistrationLink() || await checkInvitation()) return;
   try {
     const data = await request("/api/session");
     if (data.user) await enterApp(data.user);
