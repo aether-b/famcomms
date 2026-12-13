@@ -33,11 +33,13 @@ const schema = `
     is_active BOOLEAN NOT NULL DEFAULT FALSE,
     family_id BIGINT REFERENCES families(id),
     avatar_url TEXT,
+    theme TEXT NOT NULL DEFAULT 'green',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
   ALTER TABLE users ADD COLUMN IF NOT EXISTS is_super_admin BOOLEAN NOT NULL DEFAULT FALSE;
   ALTER TABLE users ADD COLUMN IF NOT EXISTS family_id BIGINT REFERENCES families(id);
   ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
+  ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'green';
 
   CREATE TABLE IF NOT EXISTS family_memberships (
     user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

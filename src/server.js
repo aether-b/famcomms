@@ -234,6 +234,26 @@ app.post("/api/profile/avatar", requireUser, (req, res, next) => {
   res.status(201).json({ avatarUrl: uploaded.url });
 }));
 
+const availableThemes = new Set(["green", "dark", "blue", "purple", "warm"]);
+
+app.get("/api/profile/theme", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions do not have a saved theme." });
+  const result = await pool.query("SELECT theme FROM users WHERE id = $1", [req.currentUser.id]);
+  if (result.rowCount === 0) return res.status(404).json({ error: "User not found." });
+  res.json({ theme: result.rows[0].theme });
+}));
+
+app.put("/api/profile/theme", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions cannot update a theme." });
+  const theme = req.body?.theme;
+  if (typeof theme !== "string" || !availableThemes.has(theme)) {
+    return res.status(400).json({ error: "Choose a supported theme." });
+  }
+  const result = await pool.query("UPDATE users SET theme = $1 WHERE id = $2 RETURNING theme", [theme, req.currentUser.id]);
+  if (result.rowCount === 0) return res.status(404).json({ error: "User not found." });
+  res.json({ theme: result.rows[0].theme });
+}));
+
 app.post("/api/rooms/:roomId/uploads", requireUser, (req, res, next) => {
   if (req.session.familyCode) return res.status(403).json({ error: "Temporary sessions cannot upload images." });
   next();
@@ -1358,8 +1378,8 @@ app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) 
     [req.params.roomId, req.currentUser.family_id, Boolean(req.session.familyCode), beforeId, search]
   );
   const hasMore = result.rows.length > 30;
-  const rows = result.rows.slice(0, 30).reverse();
-  res.json({ messages: rows.map(messageResponse), nextCursor: hasMore ? String(rows[0].id) : null });
+  const rows = result.rows.slice(0, 30);
+  res.json({ messages: rows.map(messageResponse), nextCursor: hasMore ? String(rows.at(-1).id) : null });
 }));
 
 app.get("/api/rooms/:roomId/pins", requireUser, asyncRoute(async (req, res) => {

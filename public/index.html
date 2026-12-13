@@ -65,6 +65,16 @@
         <nav id="room-list" aria-label="Chat rooms"></nav>
         <button id="admin-button" class="secondary hidden">Administration</button>
         <form id="profile-form" class="profile-form">
+          <label for="theme-select">Theme
+            <select id="theme-select">
+              <option value="green">Green</option>
+              <option value="dark">Dark</option>
+              <option value="blue">Blue</option>
+              <option value="purple">Purple</option>
+              <option value="warm">Warm</option>
+            </select>
+          </label>
+          <p id="theme-status" class="notice" role="status"></p>
           <img id="profile-avatar" class="avatar avatar-large hidden" alt="Your profile picture">
           <label for="profile-picture" class="upload-label">Update profile picture</label>
           <input id="profile-picture" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif">

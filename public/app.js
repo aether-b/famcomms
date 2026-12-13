@@ -40,6 +40,11 @@ function escapeText(element, value) {
   return element;
 }
 
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $("#theme-select").value = theme;
+}
+
 function formatTime(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" }).format(new Date(value));
 }
@@ -160,6 +165,7 @@ function createMessageElement(message) {
         if (state.roomId === roomId) updatePinButton(article);
       }
     });
+
     article.append(pin);
     updatePinButton(article);
   }
@@ -170,8 +176,10 @@ function updatePinButton(article) {
   const button = article.querySelector(".pin-button");
   if (!button) return;
   const pinned = state.pins.has(article.dataset.messageId);
-  button.textContent = pinned ? "Unpin" : "Pin";
-  button.setAttribute("aria-label", pinned ? "Unpin message" : "Pin message");
+  button.textContent = "📌";
+  button.title = pinned ? "Unpin message" : "Pin message";
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-pressed", String(pinned));
   button.disabled = !state.pinsLoaded;
 }
 
@@ -337,7 +345,6 @@ function renderMessage(message, { prepend = false } = {}) {
   if (prepend) $("#messages").prepend(article);
   else $("#messages").append(article);
   if (!state.user.isFamilyCode) readObserver.observe(article);
-  if (!prepend) $("#messages").scrollTop = $("#messages").scrollHeight;
 }
 
 function renderRooms() {
@@ -406,6 +413,7 @@ async function joinRoom(room) {
   const data = await request(`/api/rooms/${room.id}/messages`);
   if (state.roomId !== room.id) return;
   data.messages.forEach(renderMessage);
+  $("#messages").scrollTop = 0;
   await loadPins();
   if (state.roomId !== room.id) return;
   state.messageCursor = data.nextCursor;
@@ -454,7 +462,7 @@ async function loadSearchResults({ append = false } = {}) {
       for (const article of results.children) readObserver.unobserve(article);
       results.replaceChildren();
     }
-    for (const message of [...data.messages].reverse()) {
+    for (const message of data.messages) {
       const article = createMessageElement(message);
       results.append(article);
       if (!state.user.isFamilyCode) readObserver.observe(article);
@@ -506,19 +514,15 @@ $("#load-older-messages").addEventListener("click", async () => {
   state.loadingOlder = true;
   const button = $("#load-older-messages");
   button.disabled = true;
-  const oldHeight = $("#messages").scrollHeight;
   const roomId = state.roomId;
   try {
     const data = await request(
       `/api/rooms/${roomId}/messages?before=${encodeURIComponent(state.messageCursor)}`
     );
     if (roomId !== state.roomId) return;
-    for (const message of [...data.messages].reverse()) {
-      renderMessage(message, { prepend: true });
-    }
+    data.messages.forEach(renderMessage);
     state.messageCursor = data.nextCursor;
     button.classList.toggle("hidden", !state.messageCursor);
-    $("#messages").scrollTop = $("#messages").scrollHeight - oldHeight;
   } catch (error) {
     window.alert(error.message);
   } finally {
@@ -531,7 +535,7 @@ function connectSocket() {
   state.socket = io();
   state.socket.on("message:new", (message) => {
     if (message.roomId !== state.roomId) return;
-    renderMessage(message);
+    renderMessage(message, { prepend: true });
     const room = state.rooms.find((candidate) => candidate.id === message.roomId);
     if (room) {
       room.latestActivity = message.createdAt;
@@ -574,6 +578,19 @@ async function enterApp(user) {
   resetPins();
   resetRoomSearch();
   state.user = user;
+  if (user.isFamilyCode) {
+    applyTheme("green");
+    $("#theme-status").textContent = "";
+  } else {
+    try {
+      const { theme } = await request("/api/profile/theme");
+      applyTheme(theme);
+      $("#theme-status").textContent = "";
+    } catch (error) {
+      applyTheme("green");
+      $("#theme-status").textContent = `Unable to load saved theme: ${error.message}`;
+    }
+  }
   $("#registration-url").value = "";
   $("#registration-url-label").classList.add("hidden");
   $("#registration-link-message").textContent = "";
@@ -945,6 +962,7 @@ $("#logout").addEventListener("click", async () => {
   await request("/api/logout", { method: "POST" });
   state.socket?.disconnect();
   state.user = null;
+  applyTheme("green");
   state.roomId = null;
   resetReads();
   resetPins();
@@ -1011,6 +1029,26 @@ $("#profile-picture").addEventListener("change", async () => {
     $("#profile-message").textContent = error.message;
   } finally {
     $("#profile-picture").value = "";
+  }
+});
+
+$("#theme-select").addEventListener("change", async (event) => {
+  const select = event.target;
+  const previousTheme = document.documentElement.dataset.theme || "green";
+  select.disabled = true;
+  $("#theme-status").textContent = "Saving theme...";
+  try {
+    const { theme } = await request("/api/profile/theme", {
+      method: "PUT",
+      body: JSON.stringify({ theme: select.value })
+    });
+    applyTheme(theme);
+    $("#theme-status").textContent = "Theme saved to your account.";
+  } catch (error) {
+    select.value = previousTheme;
+    $("#theme-status").textContent = `Unable to save theme: ${error.message}`;
+  } finally {
+    select.disabled = false;
   }
 });
 
