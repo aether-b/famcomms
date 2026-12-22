@@ -1577,29 +1577,43 @@ app.put("/api/device-status", requireUser, asyncRoute(async (req, res) => {
       batteryLevel < 0 || batteryLevel > 100) {
     return res.status(400).json({ error: "Battery level must be an integer from 0 to 100." });
   }
-  const result = await pool.query(
-    `WITH reported AS (
-       INSERT INTO device_status_history (
+  const values = [req.currentUser.id, req.currentUser.family_id, hasLocation ? latitude : null,
+    hasLocation ? longitude : null, hasLocation ? accuracy ?? null : null, batteryLevel];
+  const client = await pool.connect();
+  let updatedAt;
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `INSERT INTO device_statuses (
+         user_id, family_id, latitude, longitude, accuracy, battery_level, location_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6,
+         CASE WHEN $3::double precision IS NULL THEN NULL ELSE NOW() END, NOW())
+       ON CONFLICT (user_id, family_id) DO UPDATE SET
+         latitude = EXCLUDED.latitude,
+         longitude = EXCLUDED.longitude,
+         accuracy = EXCLUDED.accuracy,
+         battery_level = EXCLUDED.battery_level,
+         location_at = EXCLUDED.location_at,
+         updated_at = NOW()
+       RETURNING updated_at`,
+      values
+    );
+    updatedAt = result.rows[0].updated_at;
+    await client.query(
+      `INSERT INTO device_status_history (
          user_id, family_id, latitude, longitude, accuracy, battery_level, location_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END)
-       RETURNING 1
-     )
-     INSERT INTO device_statuses (
-       user_id, family_id, latitude, longitude, accuracy, battery_level, location_at, updated_at
-     ) SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END, NOW()
-     FROM reported
-     ON CONFLICT (user_id, family_id) DO UPDATE SET
-       latitude = EXCLUDED.latitude,
-       longitude = EXCLUDED.longitude,
-       accuracy = EXCLUDED.accuracy,
-       battery_level = EXCLUDED.battery_level,
-       location_at = EXCLUDED.location_at,
-       updated_at = NOW()
-     RETURNING updated_at`,
-    [req.currentUser.id, req.currentUser.family_id, hasLocation ? latitude : null,
-      hasLocation ? longitude : null, hasLocation ? accuracy ?? null : null, batteryLevel]
-  );
-  res.json({ ok: true, updatedAt: result.rows[0].updated_at });
+       ) VALUES ($1, $2, $3, $4, $5, $6,
+         CASE WHEN $3::double precision IS NULL THEN NULL ELSE NOW() END)`,
+      values
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  res.json({ ok: true, updatedAt });
 }));
 
 app.get("/api/family/device-status", requireUser, asyncRoute(async (req, res) => {
