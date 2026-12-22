@@ -1347,6 +1347,79 @@ function messageResponse(row) {
   };
 }
 
+async function saveChatMessage({ roomId, body, imageUrl, user, familyCode, ipAddress }) {
+  const normalizedBody = String(body ?? "").trim();
+  const normalizedId = String(roomId ?? "");
+  const uploadMatch = /^\/api\/uploads\/([0-9a-f-]{36})$/i.exec(String(imageUrl ?? ""));
+  if (!/^\d+$/.test(normalizedId) || (!normalizedBody && !uploadMatch) || normalizedBody.length > 4000) {
+    return { error: "Message must contain text or an image, with at most 4,000 characters." };
+  }
+  const room = await pool.query(
+    "SELECT name FROM rooms WHERE id = $1 AND family_id = $2",
+    [normalizedId, user.family_id]
+  );
+  if (room.rowCount === 0) return { error: "Chatroom no longer exists." };
+  if (room.rows[0].name === "Sala" && containsHyperlink(normalizedBody)) {
+    return { error: "Links are not allowed in Sala. Use plain text only." };
+  }
+  if (room.rows[0].name === "Sala" && uploadMatch) {
+    return { error: "Images are not allowed in Sala." };
+  }
+  let storedImageUrl = null;
+  if (uploadMatch) {
+    const image = await pool.query(
+      `SELECT 1 FROM uploads
+       WHERE id = $1 AND user_id = $2 AND family_id = $3 AND kind = 'message'`,
+      [uploadMatch[1], user.id, user.family_id]
+    );
+    if (image.rowCount === 0) return { error: "Image upload not found." };
+    storedImageUrl = `/api/uploads/${uploadMatch[1]}`;
+  }
+  const result = await pool.query(
+    `WITH inserted AS (
+       INSERT INTO messages (room_id, user_id, body, image_url, ip_address, guest_name, guest_id)
+       SELECT r.id, $2, $3, $7, $4, $8, $9 FROM rooms r
+       WHERE r.id = $1 AND r.family_id = $5 AND ($6 = FALSE OR r.name = 'Sala')
+       RETURNING id, body, image_url, ip_address, created_at, user_id, guest_name, guest_id
+     ), audited AS (
+       INSERT INTO audit_logs (user_id, family_id, action, ip_address, details)
+       SELECT user_id, $5, 'message_sent', $4,
+              jsonb_build_object('roomId', $1::text, 'messageId', id::text, 'guestName', guest_name)
+       FROM inserted
+     )
+     SELECT i.*, COALESCE(i.guest_name, u.display_name) AS display_name, u.avatar_url
+     FROM inserted i LEFT JOIN users u ON u.id = i.user_id`,
+    [normalizedId, user.id, normalizedBody, ipAddress, user.family_id,
+      Boolean(familyCode), storedImageUrl,
+      user.guest_id ? user.display_name : null, user.guest_id ?? null]
+  );
+  if (result.rowCount === 0) return { error: "Chatroom no longer exists." };
+  const row = result.rows[0];
+  return {
+    message: {
+      id: String(row.id), body: row.body, imageUrl: row.image_url,
+      ipAddress: row.ip_address, createdAt: row.created_at,
+      userId: row.guest_id ? `guest:${row.guest_id}` : String(row.user_id),
+      displayName: row.display_name, avatarUrl: row.avatar_url,
+      isGuest: Boolean(row.guest_id), roomId: normalizedId, readers: []
+    }
+  };
+}
+
+app.post("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) => {
+  const result = await saveChatMessage({
+    roomId: req.params.roomId,
+    body: req.body?.body,
+    imageUrl: req.body?.imageUrl,
+    user: req.currentUser,
+    familyCode: req.session.familyCode,
+    ipAddress: getIp(req)
+  });
+  if (result.error) return res.status(400).json({ error: result.error });
+  io.to(`room:${req.params.roomId}`).emit("message:new", result.message);
+  res.status(201).json({ message: result.message });
+}));
+
 app.get("/api/rooms/:roomId/messages", requireUser, asyncRoute(async (req, res) => {
   const beforeId = String(req.query.before ?? "");
   const search = String(req.query.q ?? "").trim();
@@ -1479,6 +1552,74 @@ app.post("/api/rooms/:roomId/reads", requireUser, asyncRoute(async (req, res) =>
   res.json({ ok: true });
 }));
 
+app.put("/api/device-status", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) {
+    return res.status(403).json({ error: "Temporary sessions cannot report device status." });
+  }
+  const latitude = req.body?.latitude;
+  const longitude = req.body?.longitude;
+  const accuracy = req.body?.accuracy;
+  const batteryLevel = req.body?.batteryLevel;
+  const hasLocation = latitude !== null && latitude !== undefined;
+  if (hasLocation && (typeof latitude !== "number" || !Number.isFinite(latitude) ||
+      typeof longitude !== "number" || !Number.isFinite(longitude) ||
+      latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180)) {
+    return res.status(400).json({ error: "Provide a valid latitude and longitude." });
+  }
+  if (!hasLocation && longitude !== null && longitude !== undefined) {
+    return res.status(400).json({ error: "Longitude requires a latitude." });
+  }
+  if (accuracy !== null && accuracy !== undefined &&
+      (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0)) {
+    return res.status(400).json({ error: "Accuracy must be a non-negative number." });
+  }
+  if (typeof batteryLevel !== "number" || !Number.isInteger(batteryLevel) ||
+      batteryLevel < 0 || batteryLevel > 100) {
+    return res.status(400).json({ error: "Battery level must be an integer from 0 to 100." });
+  }
+  const result = await pool.query(
+    `INSERT INTO device_statuses (
+       user_id, family_id, latitude, longitude, accuracy, battery_level, location_at, updated_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END, NOW())
+     ON CONFLICT (user_id, family_id) DO UPDATE SET
+       latitude = EXCLUDED.latitude,
+       longitude = EXCLUDED.longitude,
+       accuracy = EXCLUDED.accuracy,
+       battery_level = EXCLUDED.battery_level,
+       location_at = EXCLUDED.location_at,
+       updated_at = NOW()
+     RETURNING updated_at`,
+    [req.currentUser.id, req.currentUser.family_id, hasLocation ? latitude : null,
+      hasLocation ? longitude : null, hasLocation ? accuracy ?? null : null, batteryLevel]
+  );
+  res.json({ ok: true, updatedAt: result.rows[0].updated_at });
+}));
+
+app.get("/api/family/device-status", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) {
+    return res.status(403).json({ error: "Temporary sessions cannot view device status." });
+  }
+  const result = await pool.query(
+    `SELECT u.id, u.display_name, d.latitude, d.longitude, d.accuracy,
+            d.battery_level, d.location_at, d.updated_at
+     FROM family_memberships m JOIN users u ON u.id = m.user_id
+     LEFT JOIN device_statuses d ON d.user_id = u.id AND d.family_id = m.family_id
+     WHERE m.family_id = $1 AND u.is_active
+     ORDER BY u.display_name, u.id`,
+    [req.currentUser.family_id]
+  );
+  res.json({ statuses: result.rows.map((row) => ({
+    id: String(row.id),
+    displayName: row.display_name,
+    latitude: row.latitude,
+    longitude: row.longitude,
+    accuracy: row.accuracy,
+    batteryLevel: row.battery_level,
+    locationAt: row.location_at,
+    updatedAt: row.updated_at
+  })) });
+}));
+
 app.get("/api/admin/audit-logs", requireUser, requireAdmin, asyncRoute(async (req, res) => {
   const result = await pool.query(
     `SELECT a.id, a.action, a.ip_address, a.details, a.created_at, u.email
@@ -1588,65 +1729,19 @@ io.on("connection", (socket) => {
 
   socket.on("message:send", async ({ roomId, body, imageUrl } = {}, callback = () => {}) => {
     try {
-      const normalizedBody = String(body ?? "").trim();
       const normalizedId = String(roomId ?? "");
-      const uploadMatch = /^\/api\/uploads\/([0-9a-f-]{36})$/i.exec(String(imageUrl ?? ""));
-      if (!/^\d+$/.test(normalizedId) || (!normalizedBody && !uploadMatch) || normalizedBody.length > 4000) {
-        return callback({ error: "Message must contain text or an image, with at most 4,000 characters." });
-      }
       if (!socket.rooms.has(`room:${normalizedId}`)) {
         return callback({ error: "Join this room before sending a message." });
       }
       const user = await socketUser(socket);
       if (!user) return socket.disconnect(true);
-      const room = await pool.query(
-        "SELECT name FROM rooms WHERE id = $1 AND family_id = $2",
-        [normalizedId, user.family_id]
-      );
-      if (room.rowCount === 0) return callback({ error: "Chatroom no longer exists." });
-      if (room.rows[0].name === "Sala" && containsHyperlink(normalizedBody)) {
-        return callback({ error: "Links are not allowed in Sala. Use plain text only." });
-      }
-      if (room.rows[0].name === "Sala" && uploadMatch) {
-        return callback({ error: "Images are not allowed in Sala." });
-      }
-      let storedImageUrl = null;
-      if (uploadMatch) {
-        const image = await pool.query(
-          `SELECT 1 FROM uploads
-           WHERE id = $1 AND user_id = $2 AND family_id = $3 AND kind = 'message'`,
-          [uploadMatch[1], user.id, user.family_id]
-        );
-        if (image.rowCount === 0) return callback({ error: "Image upload not found." });
-        storedImageUrl = `/api/uploads/${uploadMatch[1]}`;
-      }
-      const result = await pool.query(
-        `WITH inserted AS (
-           INSERT INTO messages (room_id, user_id, body, image_url, ip_address, guest_name, guest_id)
-           SELECT r.id, $2, $3, $7, $4, $8, $9 FROM rooms r
-           WHERE r.id = $1 AND r.family_id = $5 AND ($6 = FALSE OR r.name = 'Sala')
-           RETURNING id, body, image_url, ip_address, created_at, user_id, guest_name, guest_id
-         ), audited AS (
-           INSERT INTO audit_logs (user_id, family_id, action, ip_address, details)
-           SELECT user_id, $5, 'message_sent', $4,
-                  jsonb_build_object('roomId', $1::text, 'messageId', id::text, 'guestName', guest_name)
-           FROM inserted
-         )
-         SELECT i.*, COALESCE(i.guest_name, u.display_name) AS display_name, u.avatar_url
-         FROM inserted i LEFT JOIN users u ON u.id = i.user_id`,
-        [normalizedId, user.id, normalizedBody, socketIp(socket), user.family_id,
-          Boolean(socket.request.session.familyCode), storedImageUrl,
-          user.guest_id ? user.display_name : null, user.guest_id ?? null]
-      );
-      if (result.rowCount === 0) return callback({ error: "Chatroom no longer exists." });
-      const row = result.rows[0];
-      const message = {
-        id: String(row.id), body: row.body, imageUrl: row.image_url,
-        ipAddress: row.ip_address, createdAt: row.created_at,
-        userId: row.guest_id ? `guest:${row.guest_id}` : String(row.user_id), displayName: row.display_name,
-        avatarUrl: row.avatar_url, isGuest: Boolean(row.guest_id), roomId: normalizedId
-      };
-      io.to(`room:${normalizedId}`).emit("message:new", message);
+      const result = await saveChatMessage({
+        roomId: normalizedId, body, imageUrl, user,
+        familyCode: socket.request.session.familyCode,
+        ipAddress: socketIp(socket)
+      });
+      if (result.error) return callback({ error: result.error });
+      io.to(`room:${normalizedId}`).emit("message:new", result.message);
       callback({ ok: true });
     } catch (error) {
       console.error("Unable to save chat message:", error);

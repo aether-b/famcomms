@@ -56,6 +56,13 @@ New family chat messages are compiled every five minutes into one family-address
 
 Messages show the names of members who have viewed them in an active tab, including when a message appears in search results. A sender's own messages and temporary family-code sessions do not create read receipts. Receipts start when this feature is deployed; previous views cannot be recovered. The database adds a separate receipt table without altering existing messages.
 
+The Flutter client in the separate `family_connect` project uses the existing
+cookie session API for chat. Opted-in devices periodically report their latest
+battery level and, when permitted, location. These reports are exposed only to
+registered members of the same currently selected family through
+`GET /api/family/device-status`; temporary family-code sessions cannot report or
+view them.
+
 ## Mail server
 
 The included Mailpit service makes development email self-contained. For production, replace the SMTP settings in `.env` with your SMTP server's `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, and `MAIL_FROM` values. Set `APP_URL` to the public application URL so invitation links are reachable.
