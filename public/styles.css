@@ -240,6 +240,13 @@ footer { margin-top: auto; padding: 1rem; text-align: center; color: var(--muted
 .checkbox-label { display: flex; align-items: center; gap: .55rem; font-weight: 500; }
 .checkbox-label input { width: auto; }
 .audit-list { max-height: 600px; overflow-y: auto; }
+.muted-copy { color: var(--muted); font-size: .85rem; }
+.device-status-list { max-height: 440px; overflow-y: auto; }
+.device-status-item { display: grid; gap: .5rem; }
+.device-status-summary { display: flex; align-items: center; gap: .6rem; }
+.device-location { color: var(--accent); font-size: .85rem; overflow-wrap: anywhere; }
+.device-history { display: grid; gap: .35rem; padding: .65rem; background: var(--surface); border-radius: .45rem; }
+.device-history-row { color: var(--small); font-size: .78rem; line-height: 1.35; }
 #users, #admin-rooms { max-height: 340px; overflow-y: auto; padding-right: .25rem; }
 
 @media (max-width: 760px) {

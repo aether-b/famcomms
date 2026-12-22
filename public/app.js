@@ -1054,9 +1054,9 @@ $("#theme-select").addEventListener("change", async (event) => {
 
 async function loadAdmin() {
   const currentUser = state.user;
-  const [familyData, userData, roomData, auditData] = await Promise.all([
+  const [familyData, userData, roomData, auditData, deviceStatusData] = await Promise.all([
     request("/api/admin/families"), request("/api/admin/users"), request("/api/admin/rooms"),
-    request("/api/admin/audit-logs")
+    request("/api/admin/audit-logs"), request("/api/admin/device-status")
   ]);
   if (state.user !== currentUser) return;
   state.families = familyData.families;
@@ -1282,6 +1282,84 @@ async function loadAdmin() {
       item.append(remove);
     }
     adminRooms.append(item);
+  }
+  const deviceStatuses = $("#admin-device-status");
+  deviceStatuses.replaceChildren();
+  for (const status of deviceStatusData.statuses) {
+    const item = document.createElement("div");
+    item.className = "data-item device-status-item";
+    const summary = document.createElement("div");
+    summary.className = "device-status-summary";
+    if (status.avatarUrl) {
+      const avatar = document.createElement("img");
+      avatar.className = "avatar";
+      avatar.src = status.avatarUrl;
+      avatar.alt = `${status.displayName}'s profile picture`;
+      summary.append(avatar);
+    }
+    const identity = document.createElement("div");
+    const name = document.createElement("strong");
+    name.textContent = status.displayName;
+    const detail = document.createElement("small");
+    detail.textContent = status.updatedAt
+      ? `Battery ${status.batteryLevel ?? "unknown"}% · ${formatTime(status.updatedAt)}`
+      : "No report yet";
+    identity.append(name, detail);
+    summary.append(identity);
+    item.append(summary);
+    if (status.latitude !== null && status.longitude !== null) {
+      const location = document.createElement("a");
+      location.className = "device-location";
+      location.href = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${status.latitude},${status.longitude}`)}`;
+      location.target = "_blank";
+      location.rel = "noopener noreferrer";
+      location.textContent = `${Number(status.latitude).toFixed(5)}, ${Number(status.longitude).toFixed(5)}`;
+      item.append(location);
+    } else if (status.updatedAt) {
+      const location = document.createElement("small");
+      location.textContent = "Location unavailable";
+      item.append(location);
+    }
+    const historyButton = document.createElement("button");
+    historyButton.type = "button";
+    historyButton.className = "secondary";
+    historyButton.textContent = "View 3-day history";
+    const history = document.createElement("div");
+    history.className = "device-history hidden";
+    historyButton.addEventListener("click", async () => {
+      historyButton.disabled = true;
+      try {
+        if (!history.hidden && history.childElementCount > 0) {
+          history.replaceChildren();
+          history.classList.add("hidden");
+          historyButton.textContent = "View 3-day history";
+          return;
+        }
+        const data = await request(`/api/admin/device-status/${status.id}/history`);
+        history.replaceChildren();
+        if (!data.history.length) {
+          history.textContent = "No reports in the last 3 days.";
+        } else {
+          for (const report of data.history) {
+            const row = document.createElement("div");
+            row.className = "device-history-row";
+            const coordinates = report.latitude !== null && report.longitude !== null
+              ? `${Number(report.latitude).toFixed(5)}, ${Number(report.longitude).toFixed(5)}`
+              : "Location unavailable";
+            row.textContent = `${formatTime(report.reportedAt)} · Battery ${report.batteryLevel ?? "unknown"}% · ${coordinates}`;
+            history.append(row);
+          }
+        }
+        history.classList.remove("hidden");
+        historyButton.textContent = "Hide history";
+      } catch (error) {
+        window.alert(error.message);
+      } finally {
+        historyButton.disabled = false;
+      }
+    });
+    item.append(historyButton, history);
+    deviceStatuses.append(item);
   }
   const logs = $("#audit-logs");
   logs.replaceChildren();
