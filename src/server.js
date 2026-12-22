@@ -1578,9 +1578,16 @@ app.put("/api/device-status", requireUser, asyncRoute(async (req, res) => {
     return res.status(400).json({ error: "Battery level must be an integer from 0 to 100." });
   }
   const result = await pool.query(
-    `INSERT INTO device_statuses (
+    `WITH reported AS (
+       INSERT INTO device_status_history (
+         user_id, family_id, latitude, longitude, accuracy, battery_level, location_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END)
+       RETURNING 1
+     )
+     INSERT INTO device_statuses (
        user_id, family_id, latitude, longitude, accuracy, battery_level, location_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END, NOW())
+     ) SELECT $1, $2, $3, $4, $5, $6, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() END, NOW()
+     FROM reported
      ON CONFLICT (user_id, family_id) DO UPDATE SET
        latitude = EXCLUDED.latitude,
        longitude = EXCLUDED.longitude,
@@ -1600,7 +1607,7 @@ app.get("/api/family/device-status", requireUser, asyncRoute(async (req, res) =>
     return res.status(403).json({ error: "Temporary sessions cannot view device status." });
   }
   const result = await pool.query(
-    `SELECT u.id, u.display_name, d.latitude, d.longitude, d.accuracy,
+    `SELECT u.id, u.display_name, u.avatar_url, d.latitude, d.longitude, d.accuracy,
             d.battery_level, d.location_at, d.updated_at
      FROM family_memberships m JOIN users u ON u.id = m.user_id
      LEFT JOIN device_statuses d ON d.user_id = u.id AND d.family_id = m.family_id
@@ -1611,6 +1618,7 @@ app.get("/api/family/device-status", requireUser, asyncRoute(async (req, res) =>
   res.json({ statuses: result.rows.map((row) => ({
     id: String(row.id),
     displayName: row.display_name,
+    avatarUrl: row.avatar_url,
     latitude: row.latitude,
     longitude: row.longitude,
     accuracy: row.accuracy,
@@ -1618,6 +1626,43 @@ app.get("/api/family/device-status", requireUser, asyncRoute(async (req, res) =>
     locationAt: row.location_at,
     updatedAt: row.updated_at
   })) });
+}));
+
+app.get("/api/family/device-status/:userId/history", requireUser, asyncRoute(async (req, res) => {
+  if (req.session.familyCode) {
+    return res.status(403).json({ error: "Temporary sessions cannot view device history." });
+  }
+  const userId = String(req.params.userId);
+  if (!/^\d+$/.test(userId)) return res.status(400).json({ error: "Invalid family member." });
+  const member = await pool.query(
+    `SELECT u.id, u.display_name, u.avatar_url
+     FROM family_memberships m JOIN users u ON u.id = m.user_id
+     WHERE m.family_id = $1 AND m.user_id = $2 AND u.is_active`,
+    [req.currentUser.family_id, userId]
+  );
+  if (member.rowCount === 0) return res.status(404).json({ error: "Family member not found." });
+  const history = await pool.query(
+    `SELECT latitude, longitude, accuracy, battery_level, location_at, reported_at
+     FROM device_status_history
+     WHERE family_id = $1 AND user_id = $2 AND reported_at >= NOW() - INTERVAL '3 days'
+     ORDER BY reported_at DESC`,
+    [req.currentUser.family_id, userId]
+  );
+  res.json({
+    user: {
+      id: String(member.rows[0].id),
+      displayName: member.rows[0].display_name,
+      avatarUrl: member.rows[0].avatar_url
+    },
+    history: history.rows.map((row) => ({
+      latitude: row.latitude,
+      longitude: row.longitude,
+      accuracy: row.accuracy,
+      batteryLevel: row.battery_level,
+      locationAt: row.location_at,
+      reportedAt: row.reported_at
+    }))
+  });
 }));
 
 app.get("/api/admin/audit-logs", requireUser, requireAdmin, asyncRoute(async (req, res) => {

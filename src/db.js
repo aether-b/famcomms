@@ -264,6 +264,20 @@ const schema = `
   CREATE INDEX IF NOT EXISTS device_statuses_family_updated_idx
     ON device_statuses(family_id, updated_at DESC);
 
+  CREATE TABLE IF NOT EXISTS device_status_history (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    family_id BIGINT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+    latitude DOUBLE PRECISION,
+    longitude DOUBLE PRECISION,
+    accuracy DOUBLE PRECISION,
+    battery_level SMALLINT CHECK (battery_level BETWEEN 0 AND 100),
+    location_at TIMESTAMPTZ,
+    reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS device_status_history_member_time_idx
+    ON device_status_history(family_id, user_id, reported_at DESC);
+
   CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT REFERENCES users(id),
