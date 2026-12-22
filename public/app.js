@@ -1299,10 +1299,12 @@ async function loadAdmin() {
     }
     const identity = document.createElement("div");
     const name = document.createElement("strong");
-    name.textContent = status.displayName;
+    name.textContent = status.deviceName
+      ? `${status.displayName} · ${status.deviceName}`
+      : status.displayName;
     const detail = document.createElement("small");
     detail.textContent = status.updatedAt
-      ? `Battery ${status.batteryLevel ?? "unknown"}% · ${formatTime(status.updatedAt)}`
+      ? `${status.deviceModel ?? status.platform ?? "Device"} · Battery ${status.batteryLevel ?? "unknown"}% · ${formatTime(status.updatedAt)}`
       : "No report yet";
     identity.append(name, detail);
     summary.append(identity);
@@ -1346,7 +1348,8 @@ async function loadAdmin() {
             const coordinates = report.latitude !== null && report.longitude !== null
               ? `${Number(report.latitude).toFixed(5)}, ${Number(report.longitude).toFixed(5)}`
               : "Location unavailable";
-            row.textContent = `${formatTime(report.reportedAt)} · Battery ${report.batteryLevel ?? "unknown"}% · ${coordinates}`;
+            const device = [report.deviceName, report.deviceModel, report.platform].filter(Boolean).join(" · ");
+            row.textContent = `${formatTime(report.reportedAt)} · ${device || "Device"} · Battery ${report.batteryLevel ?? "unknown"}% · ${coordinates}`;
             history.append(row);
           }
         }

@@ -259,8 +259,18 @@ const schema = `
     battery_level SMALLINT CHECK (battery_level BETWEEN 0 AND 100),
     location_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (user_id, family_id)
+    device_id TEXT NOT NULL DEFAULT 'legacy',
+    device_name TEXT,
+    device_model TEXT,
+    platform TEXT,
+    PRIMARY KEY (user_id, family_id, device_id)
   );
+  ALTER TABLE device_statuses ADD COLUMN IF NOT EXISTS device_id TEXT NOT NULL DEFAULT 'legacy';
+  ALTER TABLE device_statuses ADD COLUMN IF NOT EXISTS device_name TEXT;
+  ALTER TABLE device_statuses ADD COLUMN IF NOT EXISTS device_model TEXT;
+  ALTER TABLE device_statuses ADD COLUMN IF NOT EXISTS platform TEXT;
+  ALTER TABLE device_statuses DROP CONSTRAINT IF EXISTS device_statuses_pkey;
+  ALTER TABLE device_statuses ADD PRIMARY KEY (user_id, family_id, device_id);
   CREATE INDEX IF NOT EXISTS device_statuses_family_updated_idx
     ON device_statuses(family_id, updated_at DESC);
 
@@ -273,10 +283,20 @@ const schema = `
     accuracy DOUBLE PRECISION,
     battery_level SMALLINT CHECK (battery_level BETWEEN 0 AND 100),
     location_at TIMESTAMPTZ,
+    device_id TEXT NOT NULL DEFAULT 'legacy',
+    device_name TEXT,
+    device_model TEXT,
+    platform TEXT,
     reported_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
+  ALTER TABLE device_status_history ADD COLUMN IF NOT EXISTS device_id TEXT NOT NULL DEFAULT 'legacy';
+  ALTER TABLE device_status_history ADD COLUMN IF NOT EXISTS device_name TEXT;
+  ALTER TABLE device_status_history ADD COLUMN IF NOT EXISTS device_model TEXT;
+  ALTER TABLE device_status_history ADD COLUMN IF NOT EXISTS platform TEXT;
   CREATE INDEX IF NOT EXISTS device_status_history_member_time_idx
     ON device_status_history(family_id, user_id, reported_at DESC);
+  CREATE INDEX IF NOT EXISTS device_status_history_device_time_idx
+    ON device_status_history(family_id, user_id, device_id, reported_at DESC);
 
   CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGSERIAL PRIMARY KEY,
